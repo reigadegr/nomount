@@ -810,6 +810,30 @@ static int nm_hijacked_rmdir(struct inode *dir, struct dentry *dentry)
     return -EPERM;
 }
 
+/*
+ * 建目录同样绕开 lookup：负 dentry 一到，VFS 就把请求交给文件系统，而真实
+ * 存储里那个目录还在，EEXIST 原样转回用户态——「看不见」和「建不了」两句话
+ * 互相打架，等于把存在性从写操作这一侧漏了出去。
+ *
+ * 隐藏的名字对本 fsuid 就是不存在的，建也建不了，直接按不存在回。想在隐藏
+ * 路径上落盘得先有写侧的重定向，whiteout 只改读侧视图，做不到。
+ */
+static int nm_hijacked_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
+{
+    const struct inode_operations *orig_iop;
+    struct nm_dir_ops *nm_iop;
+    bool whiteout;
+
+    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout) && whiteout)
+        return -ENOENT;
+
+    orig_iop = smp_load_acquire(&dir->i_op);
+    nm_iop = nm_get_nm_iop(orig_iop);
+    if (unlikely(!nm_iop || !nm_iop->orig_iop || !nm_iop->orig_iop->mkdir))
+        return -EPERM;
+    return nm_iop->orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
+}
+
 static int nm_hijacked_link(struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
 {
     const struct inode_operations *orig_iop;
@@ -1613,6 +1637,7 @@ static inline int nm_hijack_dir_ops(struct nm_dir_node *dir_node, struct inode *
         ops->fake_iop.rename = nm_hijacked_rename;
         ops->fake_iop.rmdir  = nm_hijacked_rmdir;
         if (iop->link) ops->fake_iop.link = nm_hijacked_link;
+        if (iop->mkdir) ops->fake_iop.mkdir = nm_hijacked_mkdir;
         if (iop->atomic_open) ops->fake_iop.atomic_open = nm_hijacked_atomic_open;
     }
     if (fop) {
