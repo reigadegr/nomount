@@ -110,6 +110,39 @@ static bool nm_backing_gone(struct dentry *d)
     return !inode || inode->i_nlink == 0;
 }
 
+/* 隐藏名字上 mkdir 建出来的目录（影子）落在同级容器里，容器按 uid 区分。 */
+#define NM_SHADOW_PREFIX ".nomount-"
+
+static bool nm_is_shadow_container(const char *name, int len)
+{
+    return len > (int)sizeof(NM_SHADOW_PREFIX) - 1 && !memcmp(name, NM_SHADOW_PREFIX, sizeof(NM_SHADOW_PREFIX) - 1);
+}
+
+/*
+ * 找本 fsuid 的影子目录：容器和影子两次 dcache 查找，容器不存在时一次负缓存
+ * 之后连慢路径都不走。影子还没建出来时返回 NULL。
+ */
+static struct dentry *nm_lookup_shadow(struct dentry *parent, const struct qstr *name, uid_t fsuid)
+{
+    char buf[sizeof(NM_SHADOW_PREFIX) + 10];
+    struct dentry *container, *child;
+    int len;
+
+    len = snprintf(buf, sizeof(buf), NM_SHADOW_PREFIX "%u", fsuid);
+    if (unlikely(len >= sizeof(buf))) return NULL;
+    container = nm_lookup_one_len_unlocked(buf, parent, len);
+    if (IS_ERR(container)) return NULL;
+    if (!d_is_dir(container)) { dput(container); return NULL; }
+
+    child = nm_lookup_one_len_unlocked(name->name, container, name->len);
+    dput(container);
+    if (IS_ERR(child) || !d_is_dir(child)) {
+        if (!IS_ERR(child)) dput(child);
+        return NULL;
+    }
+    return child;
+}
+
 static bool nm_resolve_rule_from_leaf(struct nm_leaf *leaf, uid_t fsuid, struct nm_rule_info *out)
 {
     struct nm_rule *rule = nm_select_rule(leaf, fsuid);
@@ -254,6 +287,11 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     NM_ACTOR_RET ret;
 
     if (likely(namelen > 0 && !(namelen <= 2 && name[0] == '.' && (namelen == 1 || name[1] == '.')))) {
+        /* 影子容器是模块自己的地盘，root 留着排障，别的视图里不出现。 */
+        if (unlikely(nm_is_shadow_container(name, namelen) && proxy->fsuid)) {
+            proxy->ctx.pos = offset;
+            return NM_ACTOR_CONTINUE;
+        }
         rcu_guard();
         struct nm_leaf *leaf = nm_find_leaf_in_dir(proxy->dir_node, name, namelen);
         struct nm_rule *rule = leaf ? nm_select_rule(leaf, proxy->fsuid) : NULL;
@@ -307,6 +345,8 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_d
 
 	for (u32 id = index; ; id++) {
 		char name_buf[NAME_MAX + 1];
+		struct nm_leaf *shadow_leaf = NULL;
+		struct dentry *shadow_parent = NULL;
 		int name_len = 0;
 		unsigned long v_ino = 0;
 		unsigned char d_type = 0;
@@ -320,20 +360,49 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_d
 			struct nm_rule *rule = nm_select_rule(leaf, fsuid);
 			cur_frag = nm_child_frag(nm_entries(array)[id].hash);
 			has_more = true;
-			if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(leaf, rule))) {
-				name_len = leaf->child_len;
-				if (likely(name_len <= NAME_MAX)) {
-					struct inode *r_inode = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
-					memcpy(name_buf, nm_get_child_name(leaf), name_len);
-					v_ino = leaf->v_ino;
-					d_type = r_inode ? nm_mode_to_dtype(r_inode->i_mode) : DT_DIR;
-					do_emit = true;
+			if (rule && (!native_view || nm_rule_needs_readdir(leaf, rule))) {
+				if (rule->flags & NM_FLAG_WHITEOUT) {
+					/* whiteout 名下被 mkdir 建出过影子的话，这个名字
+					 * 对本 fsuid 就是存在的，也得发出去。影子的有无要问
+					 * dcache，留到 RCU 段外面再查。 */
+					if (leaf->anchor.dentry) {
+						name_len = leaf->child_len;
+						if (likely(name_len <= NAME_MAX)) {
+							memcpy(name_buf, nm_get_child_name(leaf), name_len);
+							v_ino = leaf->v_ino;
+							atomic_inc(&leaf->refs);
+							shadow_leaf = leaf;
+							shadow_parent = READ_ONCE(dir_node->pinned_dentry);
+							if (shadow_parent) dget(shadow_parent);
+						}
+					}
+				} else {
+					name_len = leaf->child_len;
+					if (likely(name_len <= NAME_MAX)) {
+						struct inode *r_inode = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
+						memcpy(name_buf, nm_get_child_name(leaf), name_len);
+						v_ino = leaf->v_ino;
+						d_type = r_inode ? nm_mode_to_dtype(r_inode->i_mode) : DT_DIR;
+						do_emit = true;
+					}
 				}
 			}
 			if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
 		}
 		rcu_read_unlock();
 		if (!has_more) break;
+
+		if (shadow_leaf) {
+			struct dentry *child;
+
+			if (shadow_parent && (child = nm_lookup_shadow(shadow_parent, &(struct qstr)QSTR_INIT(name_buf, name_len), fsuid))) {
+				d_type = nm_mode_to_dtype(d_backing_inode(child)->i_mode);
+				do_emit = true;
+				dput(child);
+			}
+			nm_leaf_put(shadow_leaf);
+		}
+		if (shadow_parent) dput(shadow_parent);
 
 		ctx->pos = nm_pack_pos(id, cur_frag);
 		if (do_emit && !dir_emit(ctx, name_buf, name_len, v_ino, d_type)) break;
@@ -543,6 +612,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         .r_path = rule_info->r_path, .dir_node = rule_info->this_dir,
         .opaque = rule_info->this_dir && (rule_info->flags & NM_FLAG_OPAQUE),
         .backing_child = rule_info->backing_child,
+        .shadow = rule_info->shadow,
     };
     if (rule_info->leaf) probe.leaf = rule_info->leaf;
     inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, &probe);
@@ -580,6 +650,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     const struct inode_operations *orig_iop;
     struct nm_rule_info rule_info = {0};
     struct nm_dir_ops *nm_iop = NULL;
+    struct nm_leaf *leaf = NULL, *shadow_leaf = NULL;
     struct dentry *res, *target;
     bool found = false, has_leaf = false, uid_sensitive = false;
 
@@ -588,18 +659,43 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     if (likely((nm_iop = nm_get_nm_iop(orig_iop)))) {
         orig_iop = nm_iop->orig_iop;
         struct nm_dir_node *dir_node = rcu_dereference(nm_iop->dir_node);
-        struct nm_leaf *leaf = nm_find_leaf_in_dir(dir_node, dentry->d_name.name, dentry->d_name.len);
+        leaf = nm_find_leaf_in_dir(dir_node, dentry->d_name.name, dentry->d_name.len);
         has_leaf = leaf != NULL;
         if (has_leaf) {
             uid_t fsuid = current_fsuid().val;
             struct nm_rule_array *arr = rcu_dereference(leaf->rules);
             uid_sensitive = arr && arr->uid_count > 0;
             if (likely(!nm_is_uid_blocked(fsuid))) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
+            /* whiteout 的 resolve 不带 leaf 引用，而解析影子要用它的 anchor，
+             * 引用在这里拿好。 */
+            if (found && (rule_info.flags & NM_FLAG_WHITEOUT)) {
+                atomic_inc(&leaf->refs);
+                shadow_leaf = leaf;
+            }
         }
     }
     rcu_read_unlock();
 
     if (found) {
+        if (shadow_leaf && shadow_leaf->anchor.dentry && !nm_is_pseudo_fs(dir->i_sb)) {
+            struct dentry *child;
+
+            /*
+             * 这个名字上被 mkdir 建出过影子目录（见 nm_mkdir_whiteout）：对
+             * 建出影子的 uid，这里解析到影子，真实目录继续不可见；影子还没
+             * 建过就还是老样子，按不存在回负 dentry。
+             */
+            if ((child = nm_lookup_shadow(dentry->d_parent, &dentry->d_name, current_fsuid().val))) {
+                rule_info = (struct nm_rule_info){
+                    .flags = NM_FLAG_IS_DIR,
+                    .v_ino = shadow_leaf->v_ino,
+                    .key = (unsigned long)child,
+                    .r_path = { .mnt = mntget(shadow_leaf->anchor.mnt), .dentry = child },
+                    .shadow = true,
+                };
+            }
+        }
+        nm_leaf_put(shadow_leaf);
         res = nm_materialize_rule(dir, dentry, &rule_info, flags);
         /* 材质化出来的是虚拟 inode，d_time 归我们自己用，不必问原 dops。 */
         nm_stamp_dentry(IS_ERR(res) ? NULL : (res ? res : dentry), uid_sensitive, NULL);
@@ -626,11 +722,14 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
 /*
  * 最终分量上是否有对本 fsuid 生效的规则。命中时把 whiteout 的结论带回去，
  * 规则自己拿到的引用在这里放掉——调用方只关心「命中没命中、是不是隐藏」。
+ * 虚拟目录（重定向落点、影子目录）同样要问：写侧委托进去的名字不能绕过
+ * 子规则。whiteout 命中时把 leaf 连引用交出去，调用方要拿它解析影子目录。
  */
-static bool nm_match_child_rule(struct inode *dir, const struct qstr *name, bool *whiteout)
+static bool nm_match_child_rule(struct inode *dir, const struct qstr *name, bool *whiteout, struct nm_leaf **leaf_out)
 {
     struct nm_rule_info rule_info = {0};
-    struct nm_dir_ops *nm_iop;
+    struct nm_dir_node *dir_node = NULL;
+    const struct inode_operations *iop;
     struct nm_leaf *leaf;
     uid_t fsuid = current_fsuid().val;
     bool matched = false;
@@ -639,9 +738,20 @@ static bool nm_match_child_rule(struct inode *dir, const struct qstr *name, bool
     if (nm_is_uid_blocked(fsuid)) return false;
 
     rcu_read_lock();
-    nm_iop = nm_get_nm_iop(rcu_dereference(dir->i_op));
-    if (nm_iop && (leaf = nm_find_leaf_in_dir(rcu_dereference(nm_iop->dir_node), name->name, name->len))) {
+    iop = rcu_dereference(dir->i_op);
+    if (iop == &nm_dir_iops) {
+        struct nm_inode_info *info = rcu_dereference(dir->i_private);
+        dir_node = info ? READ_ONCE(info->dir_node) : NULL;
+    } else {
+        struct nm_dir_ops *nm_iop = nm_get_nm_iop(iop);
+        if (nm_iop) dir_node = rcu_dereference(nm_iop->dir_node);
+    }
+    if ((leaf = nm_find_leaf_in_dir(dir_node, name->name, name->len))) {
         matched = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
+        if (matched && (rule_info.flags & NM_FLAG_WHITEOUT) && leaf_out) {
+            atomic_inc(&leaf->refs);
+            *leaf_out = leaf;
+        }
     }
     rcu_read_unlock();
     if (!matched) return false;
@@ -651,6 +761,21 @@ static bool nm_match_child_rule(struct inode *dir, const struct qstr *name, bool
     nm_dir_put(rule_info.this_dir);
     nm_leaf_put(rule_info.leaf);
     return true;
+}
+
+static inline const struct inode_operations *nm_get_real_iop(struct inode *dir)
+{
+    const struct inode_operations *iop = smp_load_acquire(&dir->i_op);
+    struct nm_dir_ops *ops = nm_get_nm_iop(iop);
+    return ops ? ops->orig_iop : iop;
+}
+
+/* 虚拟目录（重定向落点、影子目录）背后的真实目录。 */
+static struct inode *nm_virtual_real_dir(struct inode *dir)
+{
+    struct nm_inode_info *info = READ_ONCE(dir->i_private);
+
+    return info && info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
 }
 
 /*
@@ -665,15 +790,28 @@ static bool nm_match_child_rule(struct inode *dir, const struct qstr *name, bool
 static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file,
                                    unsigned int open_flag, umode_t create_mode)
 {
-    const struct inode_operations *iop = smp_load_acquire(&dir->i_op);
-    struct nm_dir_ops *nm_iop = nm_get_nm_iop(iop);
+    const struct inode_operations *orig_iop = nm_get_real_iop(dir);
+    struct nm_leaf *leaf = NULL;
     bool whiteout;
 
-    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout))
-        return whiteout ? -ENOENT : 0;
-    if (unlikely(!nm_iop || !nm_iop->orig_iop || !nm_iop->orig_iop->atomic_open))
+    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout, &leaf)) {
+        int ret = -ENOENT;
+
+        if (!whiteout) {
+            ret = 0;
+        } else if (leaf && leaf->anchor.dentry && !nm_is_pseudo_fs(dir->i_sb)) {
+            /* 影子目录建出来之后这个名字对本 fsuid 就是存在的：退回普通
+             * lookup 让它物化出来，open 在目录上自然收 EISDIR。 */
+            struct dentry *child = nm_lookup_shadow(dentry->d_parent, &dentry->d_name, current_fsuid().val);
+
+            if (child) { dput(child); ret = 0; }
+        }
+        nm_leaf_put(leaf);
+        return ret;
+    }
+    if (unlikely(!orig_iop || !orig_iop->atomic_open))
         return 0;
-    return nm_iop->orig_iop->atomic_open(dir, dentry, file, open_flag, create_mode);
+    return orig_iop->atomic_open(dir, dentry, file, open_flag, create_mode);
 }
 
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
@@ -775,26 +913,24 @@ do_real_unlink:
     return -EPERM;
 }
 
-static inline const struct inode_operations *nm_get_real_iop(struct inode *dir)
-{
-    const struct inode_operations *iop = smp_load_acquire(&dir->i_op);
-    struct nm_dir_ops *ops = nm_get_nm_iop(iop);
-    return ops ? ops->orig_iop : iop;
-}
-
 static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *old_dentry,
                                struct inode *new_dir, struct dentry *new_dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
     struct inode *old_inode = d_inode(old_dentry);
     struct inode *new_inode = d_inode(new_dentry);
+    struct inode *r_new = new_dir;
 
     if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
         return -EPERM;
 
+    /* 新落点是虚拟目录（重定向、影子）时，fuse 拿到的是没有 nodeid 的虚拟
+     * inode，必须换成它背后的真实目录再交回原实现。 */
+    if (new_dir->i_op == &nm_dir_iops && !(r_new = nm_virtual_real_dir(new_dir)))
+        return -ENOENT;
     orig_iop = nm_get_real_iop(old_dir);
     if (orig_iop && orig_iop->rename)
-        return orig_iop->rename(IDMAP_CALL old_dir, old_dentry, new_dir, new_dentry, flags);
+        return orig_iop->rename(IDMAP_CALL old_dir, old_dentry, r_new, new_dentry, flags);
     return -EPERM;
 }
 
@@ -802,8 +938,26 @@ static int nm_hijacked_rmdir(struct inode *dir, struct dentry *dentry)
 {
     const struct inode_operations *orig_iop;
     struct inode *inode = d_inode(dentry);
-    if (inode && nm_inode_is_virtual(inode))
+    struct nm_inode_info *info;
+
+    if (inode && nm_inode_is_virtual(inode)) {
+        struct dentry *shadow;
+
+        /*
+         * 影子目录里的内容是本 fsuid 自己 mkdir 出来的，删的是自己的东西：
+         * 拆掉影子，名字回到隐藏，真实目录从头到尾没动过。别的虚拟目录是
+         * 规则映射出来的，不属于这里，照旧不给删。
+         */
+        info = READ_ONCE(inode->i_private);
+        shadow = info && info->shadow ? READ_ONCE(info->r_path.dentry) : NULL;
+        if (shadow && d_is_dir(shadow) && d_inode(shadow->d_parent)) {
+            struct inode *container = d_inode(shadow->d_parent);
+
+            if (!container->i_op->rmdir) return -EPERM;
+            return container->i_op->rmdir(container, shadow);
+        }
         return -EPERM;
+    }
     orig_iop = nm_get_real_iop(dir);
     if (orig_iop && orig_iop->rmdir)
         return orig_iop->rmdir(dir, dentry);
@@ -811,46 +965,136 @@ static int nm_hijacked_rmdir(struct inode *dir, struct dentry *dentry)
 }
 
 /*
+ * 在 parent 下确保名为 name 的目录存在：已经在了直接复用，没有就用原实现
+ * 建一个。dentry 是 lookup_one 出来的哈希负 dentry，原实现会就地实例化。
+ * 并发先建走 EEXIST 时负缓存已经陈旧，摘掉重查一次。
+ */
+static int nm_mkdir_child(IDMAP_ARG const struct inode_operations *iop, struct inode *dir,
+                          struct dentry *parent, const char *name, int len, umode_t mode, struct dentry **out)
+{
+    struct dentry *child;
+    int err = -EEXIST;
+
+    for (int retry = 0; retry < 2; retry++) {
+        child = nm_lookup_one_len_unlocked(name, parent, len);
+        if (IS_ERR(child)) return PTR_ERR(child);
+        if (d_is_dir(child)) { *out = child; return 0; }
+        if (d_is_positive(child)) { dput(child); return -EEXIST; }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+        {
+            struct dentry *de = iop->mkdir(IDMAP_CALL dir, child, mode);
+
+            if (IS_ERR(de)) err = PTR_ERR(de);
+            else {
+                if (de) { dput(child); child = de; }
+                if (d_is_dir(child)) { *out = child; return 0; }
+                err = -EIO;
+            }
+        }
+#else
+        err = iop->mkdir(IDMAP_CALL dir, child, mode);
+        if (!err && d_is_dir(child)) { *out = child; return 0; }
+        if (!err) err = -EIO;
+#endif
+        d_drop(child);
+        dput(child);
+    }
+    return err;
+}
+
+/*
+ * 隐藏的名字对本 fsuid 就是不存在的——不存在，mkdir 就该建得成。真实存储里
+ * 那个名字是别人的，动不得；目录建到同级容器 .nomount-<uid> 里的同名影子下，
+ * 之后这个名字经 nm_lookup_shadow 解析到影子，真实目录毫发无损，别的 uid
+ * 继续看不到它。容器和影子都由原文件系统用当前身份落盘，权限与真目录一致；
+ * 创建发生在 i_op 层，VFS 的 fsnotify 不会为容器多报事件。
+ */
+static int nm_mkdir_whiteout(IDMAP_ARG struct inode *dir, struct dentry *dentry, struct nm_leaf *leaf,
+                             umode_t mode, struct dentry **res)
+{
+    const struct inode_operations *orig_iop = nm_get_real_iop(dir);
+    struct dentry *container, *child;
+    char buf[sizeof(NM_SHADOW_PREFIX) + 10];
+    int err, len;
+
+    *res = NULL;
+    if (!orig_iop || !orig_iop->mkdir) return -EACCES;
+    /* anchor 没解析到说明真实路径本来就不存在，影子建了 lookup 也找不到它
+     * 的挂载点，保持「不存在」的结论。 */
+    if (!leaf->anchor.dentry || nm_is_pseudo_fs(dir->i_sb)) return -ENOENT;
+    /* 影子已经在了（上次 mkdir 建的，比如重启之后）：这个名字对本 fsuid
+     * 就是存在的，按已存在回。 */
+    if ((child = nm_lookup_shadow(dentry->d_parent, &dentry->d_name, current_fsuid().val))) {
+        dput(child);
+        return -EEXIST;
+    }
+    len = snprintf(buf, sizeof(buf), NM_SHADOW_PREFIX "%u", current_fsuid().val);
+    if (len >= sizeof(buf)) return -ENAMETOOLONG;
+
+    if ((err = nm_mkdir_child(IDMAP_CALL orig_iop, dir, dentry->d_parent, buf, len, 0700, &container))) return err;
+    err = nm_mkdir_child(IDMAP_CALL container->d_inode->i_op, container->d_inode, container,
+                         dentry->d_name.name, dentry->d_name.len, mode, &child);
+    if (err) { dput(container); return err; }
+
+    /* 影子已经落地，把名字重新解析一遍，mkdir 在它的正 dentry 上收尾。 */
+    *res = nm_hijacked_lookup(dir, dentry, 0);
+    if (IS_ERR(*res)) {
+        /* 失败时把刚建出来的影子收掉，别让下一次 mkdir 拿到莫名的 EEXIST。 */
+        if (container->d_inode->i_op->rmdir) container->d_inode->i_op->rmdir(container->d_inode, child);
+        err = PTR_ERR(*res);
+        *res = NULL;
+    }
+    dput(child);
+    dput(container);
+    return err;
+}
+
+/*
  * 建目录同样绕开 lookup：负 dentry 一到，VFS 就把请求交给文件系统，而真实
  * 存储里那个目录还在，EEXIST 原样转回用户态——「看不见」和「建不了」两句话
  * 互相打架，等于把存在性从写操作这一侧漏了出去。
  *
- * 隐藏的名字对本 fsuid 就是不存在的，建也建不了，直接按不存在回。想在隐藏
- * 路径上落盘得先有写侧的重定向，whiteout 只改读侧视图，做不到。
+ * 隐藏的名字按「不存在」处理：落到影子目录里建（nm_mkdir_whiteout），真实
+ * 名字不动。落点是重定向规则的照旧交给原实现。
  *
  * 6.15 起 mkdir 返回 dentry 而不是 int，两套签名分开写。
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
 static struct dentry *nm_hijacked_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
 {
-    const struct inode_operations *orig_iop;
-    struct nm_dir_ops *nm_iop;
+    const struct inode_operations *orig_iop = nm_get_real_iop(dir);
+    struct nm_leaf *leaf = NULL;
+    struct dentry *res = NULL;
     bool whiteout;
+    int err;
 
-    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout) && whiteout)
-        return ERR_PTR(-ENOENT);
-
-    orig_iop = smp_load_acquire(&dir->i_op);
-    nm_iop = nm_get_nm_iop(orig_iop);
-    if (unlikely(!nm_iop || !nm_iop->orig_iop || !nm_iop->orig_iop->mkdir))
+    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout, &leaf) && whiteout) {
+        err = nm_mkdir_whiteout(IDMAP_CALL dir, dentry, leaf, mode, &res);
+        nm_leaf_put(leaf);
+        return err ? ERR_PTR(err) : (res ? res : dentry);
+    }
+    if (unlikely(!orig_iop || !orig_iop->mkdir))
         return ERR_PTR(-EPERM);
-    return nm_iop->orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
+    return orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
 }
 #else
 static int nm_hijacked_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
 {
-    const struct inode_operations *orig_iop;
-    struct nm_dir_ops *nm_iop;
+    const struct inode_operations *orig_iop = nm_get_real_iop(dir);
+    struct nm_leaf *leaf = NULL;
+    struct dentry *res = NULL;
     bool whiteout;
+    int err;
 
-    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout) && whiteout)
-        return -ENOENT;
-
-    orig_iop = smp_load_acquire(&dir->i_op);
-    nm_iop = nm_get_nm_iop(orig_iop);
-    if (unlikely(!nm_iop || !nm_iop->orig_iop || !nm_iop->orig_iop->mkdir))
+    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout, &leaf) && whiteout) {
+        err = nm_mkdir_whiteout(IDMAP_CALL dir, dentry, leaf, mode, &res);
+        nm_leaf_put(leaf);
+        if (!err) dput(res);
+        return err;
+    }
+    if (unlikely(!orig_iop || !orig_iop->mkdir))
         return -EPERM;
-    return nm_iop->orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
+    return orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
 }
 #endif
 
@@ -1246,6 +1490,119 @@ negative_dentry:
     return NULL;
 }
 
+/*
+ * 虚拟目录（重定向落点、影子目录）里的写入：VFS 找到的是我们的 nm_dir_iops，
+ * 原实现收不到，操作原样交给背后的真实目录——fuse 按 nodeid + dentry 名字
+ * 处理，不关心 dcache 里挂在谁下面。创建类的先过一遍子规则，白名单藏住的
+ * 名字不能从写侧塞回真实存储；unlink/rmdir 换成对虚拟子项的拒绝，跟劫持
+ * 层的口径一致。
+ */
+static bool nm_dir_child_hidden(struct inode *dir, const struct qstr *name)
+{
+    bool whiteout;
+
+    return nm_match_child_rule(dir, name, &whiteout, NULL) && whiteout;
+}
+
+static int nm_dir_unlink(struct inode *dir, struct dentry *dentry)
+{
+    struct inode *victim = d_inode(dentry), *r_dir = nm_virtual_real_dir(dir);
+
+    if (victim && nm_inode_is_virtual(victim)) return -EPERM;
+    if (!r_dir || !r_dir->i_op->unlink) return -EPERM;
+    return r_dir->i_op->unlink(r_dir, dentry);
+}
+
+static int nm_dir_rmdir(struct inode *dir, struct dentry *dentry)
+{
+    struct inode *victim = d_inode(dentry), *r_dir = nm_virtual_real_dir(dir);
+
+    if (victim && nm_inode_is_virtual(victim)) return -EPERM;
+    if (!r_dir || !r_dir->i_op->rmdir) return -EPERM;
+    return r_dir->i_op->rmdir(r_dir, dentry);
+}
+
+static int nm_dir_create(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode, bool excl)
+{
+    struct inode *r_dir = nm_virtual_real_dir(dir);
+
+    if (nm_dir_child_hidden(dir, &dentry->d_name)) return -ENOENT;
+    if (!r_dir || !r_dir->i_op->create) return -EACCES;
+    return r_dir->i_op->create(IDMAP_CALL r_dir, dentry, mode, excl);
+}
+
+static int nm_dir_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file,
+                              unsigned int open_flag, umode_t create_mode)
+{
+    struct inode *r_dir = nm_virtual_real_dir(dir);
+
+    if (nm_dir_child_hidden(dir, &dentry->d_name)) return -ENOENT;
+    if (!r_dir || !r_dir->i_op->atomic_open) return -EACCES;
+    return r_dir->i_op->atomic_open(r_dir, dentry, file, open_flag, create_mode);
+}
+
+static int nm_dir_symlink(IDMAP_ARG struct inode *dir, struct dentry *dentry, const char *symname)
+{
+    struct inode *r_dir = nm_virtual_real_dir(dir);
+
+    if (nm_dir_child_hidden(dir, &dentry->d_name)) return -ENOENT;
+    if (!r_dir || !r_dir->i_op->symlink) return -EPERM;
+    return r_dir->i_op->symlink(IDMAP_CALL r_dir, dentry, symname);
+}
+
+static int nm_dir_mknod(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode, dev_t rdev)
+{
+    struct inode *r_dir = nm_virtual_real_dir(dir);
+
+    if (nm_dir_child_hidden(dir, &dentry->d_name)) return -ENOENT;
+    if (!r_dir || !r_dir->i_op->mknod) return -EPERM;
+    return r_dir->i_op->mknod(IDMAP_CALL r_dir, dentry, mode, rdev);
+}
+
+static int nm_dir_link(struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
+{
+    struct inode *old_inode = d_inode(old_dentry), *r_dir = nm_virtual_real_dir(dir);
+
+    if (old_inode && nm_inode_is_virtual(old_inode)) return -EPERM;
+    if (nm_dir_child_hidden(dir, &new_dentry->d_name)) return -ENOENT;
+    if (!r_dir || !r_dir->i_op->link) return -EPERM;
+    return r_dir->i_op->link(old_dentry, r_dir, new_dentry);
+}
+
+static int nm_dir_rename(IDMAP_ARG struct inode *old_dir, struct dentry *old_dentry,
+                         struct inode *new_dir, struct dentry *new_dentry, unsigned int flags)
+{
+    struct inode *old_inode = d_inode(old_dentry), *new_inode = d_inode(new_dentry);
+    struct inode *r_old = nm_virtual_real_dir(old_dir);
+    struct inode *r_new = (new_dir->i_op == &nm_dir_iops) ? nm_virtual_real_dir(new_dir) : new_dir;
+
+    if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
+        return -EPERM;
+    if (nm_dir_child_hidden(new_dir, &new_dentry->d_name)) return -ENOENT;
+    if (!r_old || !r_old->i_op->rename || !r_new) return -EPERM;
+    return r_old->i_op->rename(IDMAP_CALL r_old, old_dentry, r_new, new_dentry, flags);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+static struct dentry *nm_dir_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
+{
+    struct inode *r_dir = nm_virtual_real_dir(dir);
+
+    if (nm_dir_child_hidden(dir, &dentry->d_name)) return ERR_PTR(-ENOENT);
+    if (!r_dir || !r_dir->i_op->mkdir) return ERR_PTR(-EPERM);
+    return r_dir->i_op->mkdir(IDMAP_CALL r_dir, dentry, mode);
+}
+#else
+static int nm_dir_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
+{
+    struct inode *r_dir = nm_virtual_real_dir(dir);
+
+    if (nm_dir_child_hidden(dir, &dentry->d_name)) return -ENOENT;
+    if (!r_dir || !r_dir->i_op->mkdir) return -EPERM;
+    return r_dir->i_op->mkdir(IDMAP_CALL r_dir, dentry, mode);
+}
+#endif
+
 struct nm_xattr_proxy {
     struct xattr_handler fake;
     const struct xattr_handler *orig;
@@ -1331,7 +1688,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
     bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
-    bool uid_sensitive = false;
+    bool uid_sensitive = false, shadow_possible = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -1383,8 +1740,12 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         uid_sensitive = arr && arr->uid_count > 0;
         if ((rule = nm_select_rule(leaf, fsuid))) {
             has_rule = true;
-            if (rule->flags & NM_FLAG_WHITEOUT)
+            if (rule->flags & NM_FLAG_WHITEOUT) {
                 whiteout = true;
+                /* 这个名字上有可能被 mkdir 建出过影子（anchor 有解析到才
+                 * 可能），负 dentry 的结论得出去重查一遍。 */
+                shadow_possible = leaf->anchor.dentry != NULL;
+            }
             else if (inode && nm_inode_is_virtual(inode)) {
                 if (rule->flags & NM_FLAG_IS_DIR)
                     match_rule = nm_inode_matches_binding(inode, &rule->r_path, leaf->this_dir, rule->flags & NM_FLAG_OPAQUE);
@@ -1412,6 +1773,17 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     // 补上之后后续访问又能回到快路径，不会一直停在慢路径上。
     if (whiteout && !inode) {
         if (weak) return 0;
+        if (shadow_possible) {
+            /* 这个 uid 的影子可能被 mkdir 建出来了（比如别的 uid 访问后把
+             * 共享 dentry 翻成了负的）：负缓存对没有影子的 uid 才成立，
+             * 有影子得丢了重新解析，别拿 ENOENT 顶回去。影子的有无要问
+             * dcache，RCU-walk 里问不了，先退出去换步态。 */
+            struct dentry *child;
+
+            if (flags & LOOKUP_RCU) return -ECHILD;
+            child = nm_lookup_shadow(dentry->d_parent, name, current_fsuid().val);
+            if (child) { dput(child); return nm_drop_dentry(dentry, flags, weak); }
+        }
         nm_stamp_dentry(dentry, uid_sensitive, orig_dops);
         return 1;
     }
@@ -1586,6 +1958,15 @@ static const struct inode_operations nm_dir_iops = {
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
+    .atomic_open = nm_dir_atomic_open,
+    .create = nm_dir_create,
+    .mkdir = nm_dir_mkdir,
+    .unlink = nm_dir_unlink,
+    .rmdir = nm_dir_rmdir,
+    .symlink = nm_dir_symlink,
+    .mknod = nm_dir_mknod,
+    .link = nm_dir_link,
+    .rename = nm_dir_rename,
 };
 
 /* --- Hijacking Management --- */

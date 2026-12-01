@@ -137,6 +137,7 @@ struct nm_inode_info {
     struct file *r_file;
     bool opaque;
     bool backing_child;
+    bool shadow;
     struct rcu_head rcu;
 };
 
@@ -196,6 +197,7 @@ struct nm_leaf {
 struct nm_rule_info {
     u16 flags;
     bool backing_child;
+    bool shadow;
     unsigned long v_ino;
     unsigned long key;
     struct path r_path;
