@@ -817,7 +817,26 @@ static int nm_hijacked_rmdir(struct inode *dir, struct dentry *dentry)
  *
  * 隐藏的名字对本 fsuid 就是不存在的，建也建不了，直接按不存在回。想在隐藏
  * 路径上落盘得先有写侧的重定向，whiteout 只改读侧视图，做不到。
+ *
+ * 6.15 起 mkdir 返回 dentry 而不是 int，两套签名分开写。
  */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+static struct dentry *nm_hijacked_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
+{
+    const struct inode_operations *orig_iop;
+    struct nm_dir_ops *nm_iop;
+    bool whiteout;
+
+    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout) && whiteout)
+        return ERR_PTR(-ENOENT);
+
+    orig_iop = smp_load_acquire(&dir->i_op);
+    nm_iop = nm_get_nm_iop(orig_iop);
+    if (unlikely(!nm_iop || !nm_iop->orig_iop || !nm_iop->orig_iop->mkdir))
+        return ERR_PTR(-EPERM);
+    return nm_iop->orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
+}
+#else
 static int nm_hijacked_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry, umode_t mode)
 {
     const struct inode_operations *orig_iop;
@@ -833,6 +852,7 @@ static int nm_hijacked_mkdir(IDMAP_ARG struct inode *dir, struct dentry *dentry,
         return -EPERM;
     return nm_iop->orig_iop->mkdir(IDMAP_CALL dir, dentry, mode);
 }
+#endif
 
 static int nm_hijacked_link(struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
 {
