@@ -1611,11 +1611,11 @@ static void nm_install_sdops_hook(struct nm_sop *nm_sop)
      * 永远插不上手。把 s_d_op 也换成我们的版本，之后这个 sb 上新建的 dentry
      * 无论谁建的，revalidate 都会先过一遍规则。没有 d_revalidate 的文件系统
      * 本来就不在 dcache 里保留跨 lookup 的语义，不用动。 */
-    if (nm_sop->orig_sdops || !sb->s_d_op || !sb->s_d_op->d_revalidate) return;
-    nm_sop->orig_sdops = sb->s_d_op;
-    nm_sop->fake_sdops = *sb->s_d_op;
+    if (nm_sop->orig_sdops || !NM_SB_DOPS(sb) || !NM_SB_DOPS(sb)->d_revalidate) return;
+    nm_sop->orig_sdops = NM_SB_DOPS(sb);
+    nm_sop->fake_sdops = *NM_SB_DOPS(sb);
     nm_sop->fake_sdops.d_revalidate = nm_sb_d_revalidate;
-    smp_store_release(&sb->s_d_op, &nm_sop->fake_sdops);
+    smp_store_release(&NM_SB_DOPS(sb), &nm_sop->fake_sdops);
     nm_debug("s_d_op hijacked for dev: 0x%x\n", sb->s_dev);
 }
 
@@ -1882,8 +1882,8 @@ static void nm_unhook_superblock_locked(struct nm_sop *nm_sop)
         smp_store_release(&sb->s_op, nm_sop->orig_sop);
     if (nm_sop->orig_export_op && READ_ONCE(sb->s_export_op) == &nm_sop->fake_export_op)
         smp_store_release(&sb->s_export_op, nm_sop->orig_export_op);
-    if (nm_sop->orig_sdops && READ_ONCE(sb->s_d_op) == &nm_sop->fake_sdops)
-        smp_store_release(&sb->s_d_op, nm_sop->orig_sdops);
+    if (nm_sop->orig_sdops && READ_ONCE(NM_SB_DOPS(sb)) == &nm_sop->fake_sdops)
+        smp_store_release(&NM_SB_DOPS(sb), nm_sop->orig_sdops);
     if (nm_sop->fake_xattr && READ_ONCE(sb->s_xattr) == nm_sop->fake_xattr)
         smp_store_release((const struct xattr_handler ***)&sb->s_xattr, nm_sop->orig_xattr);
     list_del_rcu(&nm_sop->list);

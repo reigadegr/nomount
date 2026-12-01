@@ -415,6 +415,13 @@ struct nm_del_hdr {
     #define IDMAP_CALL /* Nothing */
 #endif
 
+/* 6.17 起 super_block 的默认 d_op 成员更名为 __s_d_op，语义未变。 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+    #define NM_SB_DOPS(sb) ((sb)->__s_d_op)
+#else
+    #define NM_SB_DOPS(sb) ((sb)->s_d_op)
+#endif
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
     #define NM_ACTOR_RET bool
     #define NM_ACTOR_CONTINUE true
