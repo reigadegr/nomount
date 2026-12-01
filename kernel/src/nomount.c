@@ -1623,6 +1623,29 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     spin_unlock(&dentry->d_lock);
 }
 
+/*
+ * 规则落到某个名字上之后，dcache 里可能还留着这个名字的旧目录项。
+ * 单纯 d_drop() 覆盖不到 FUSE 这类自带 d_revalidate 的文件系统：它们的
+ * dentry 由 s_d_op 统一拿到 revalidate，lookup_fast 命中缓存后问的是文件
+ * 系统自己的实现，规则根本没机会跑，隐藏就漏了。
+ *
+ * 所以先把 d_op 换成本模块的版本（原实现留作回退），再让缓存失效。下一次
+ * 解析要么经过注入的 d_revalidate，要么落到 __lookup_slow 进 lookup，两条
+ * 路都会回到规则判断。
+ */
+static void nm_evict_child(struct inode *dir, struct dentry *parent, const char *name, int len)
+{
+    struct dentry *child;
+
+    if (!dir || !parent) return;
+    child = nm_hash_and_lookup(parent, &(struct qstr)QSTR_INIT(name, len));
+    if (!child) return;
+    nm_hijack_dentry_ops(dir, child, false);
+    d_invalidate(child);
+    d_drop(child);
+    dput(child);
+}
+
 static void nm_clear_dops_sb(struct super_block *sb)
 {
     struct inode *inode;
@@ -2114,10 +2137,8 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
             if ((rule && !(rule->flags & NM_FLAG_IS_DIR)) || !parent->this_dir) { err = -ENOTDIR; break; }
             if (parent->anchor.dentry && (err = nm_hijack_dir_ops(parent->this_dir, d_backing_inode(parent->anchor.dentry)))) break;
             err = nm_inject_child_locked(parent->this_dir, child, name, name_len);
-            if (!err && parent->anchor.dentry) {
-                struct dentry *dentry = nm_hash_and_lookup(parent->anchor.dentry, &(struct qstr)QSTR_INIT(name, name_len));
-                if (dentry) { d_drop(dentry); dput(dentry); }
-            }
+            if (!err && parent->anchor.dentry)
+                nm_evict_child(d_backing_inode(parent->anchor.dentry), parent->anchor.dentry, name, name_len);
             break;
         }
 
@@ -2150,8 +2171,7 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
             }
             if (!err && !(err = nm_inject_child_locked(dir, child, name, name_len))) {
                 if (!virtual && !dir->owner && !dir->pinned_dentry) dir->pinned_dentry = dget(path.dentry);
-                struct dentry *child = nm_hash_and_lookup(path.dentry, &(struct qstr)QSTR_INIT(name, name_len));
-                if (child) { d_drop(child); dput(child); }
+                nm_evict_child(inode, path.dentry, name, name_len);
             }
             nm_dir_put(dir);
             path_put(&path);
