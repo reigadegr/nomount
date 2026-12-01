@@ -1374,7 +1374,18 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
     }
 
-    if (!has_rule) orig_dops = nm_get_orig_dops(iop);
+    if (!has_rule) {
+        orig_dops = nm_get_orig_dops(iop);
+        if (!orig_dops) {
+            /* 父目录没被劫持时（FUSE 深层路径），dentry 的 d_op 若是这个 sb 级
+             * 的 fake，原 dops 从它身上取，别透传成 NULL 让原文件系统的一致性
+             * 检查整个消失。 */
+            struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&dentry->d_sb->s_op));
+
+            if (nm_sop && READ_ONCE(dentry->d_op) == &nm_sop->fake_sdops)
+                orig_dops = nm_sop->orig_sdops;
+        }
+    }
     rcu_read_unlock();
 
     // 走到这里说明视图是对的，补一次 stamp：规则刚变更过时快路径会失效一次，
@@ -1459,6 +1470,37 @@ static int nm_d_revalidate(struct dentry *dentry, unsigned int flags) {
 }
 #endif
 
+/*
+ * sb->s_d_op 级的 revalidate。能走到这里的 dentry 有个共同点：不是 lookup 出来的，
+ * 规则本来管不到它们，所以绝大多数挂在没被劫持的目录下，规则无从生效——
+ * 直接透传原 dops，别把整棵 FUSE 树拖进规则判定的慢路径。父目录被劫持的
+ * 才需要过一遍完整判定，命中的交给 common 丢弃重建。
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+static int nm_sb_d_revalidate(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags)
+{
+    const struct inode_operations *piop = smp_load_acquire(&parent_inode->i_op);
+    const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
+
+    if (piop != &nm_dir_iops && !nm_get_nm_iop(piop))
+        return nm_call_orig_revalidate(container_of(dop, struct nm_sop, fake_sdops)->orig_sdops,
+                                       parent_inode, name, dentry, flags);
+    return nm_d_revalidate_common(parent_inode, name, dentry, flags, false);
+}
+#else
+static int nm_sb_d_revalidate(struct dentry *dentry, unsigned int flags)
+{
+    struct inode *parent_inode = d_inode(READ_ONCE(dentry->d_parent));
+    const struct inode_operations *piop = smp_load_acquire(&parent_inode->i_op);
+    const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
+
+    if (piop != &nm_dir_iops && !nm_get_nm_iop(piop))
+        return nm_call_orig_revalidate(container_of(dop, struct nm_sop, fake_sdops)->orig_sdops,
+                                       parent_inode, &dentry->d_name, dentry, flags);
+    return nm_d_revalidate_common(parent_inode, &dentry->d_name, dentry, flags, false);
+}
+#endif
+
 static const struct dentry_operations nm_dops = {
     .d_revalidate = nm_d_revalidate,
     .d_weak_revalidate = nm_d_weak_revalidate,
@@ -1539,6 +1581,24 @@ static void nm_install_export_hook(struct nm_sop *nm_sop)
     nm_debug("export_ops hijacked for dev: 0x%x\n", sb->s_dev);
 }
 
+static void nm_install_sdops_hook(struct nm_sop *nm_sop)
+{
+    struct super_block *sb = nm_sop->sb;
+
+    /* FUSE 这类文件系统不经过 lookup 也能往 dcache 里塞正 dentry（READDIRPLUS
+     * 对负 dentry 走 d_alloc_parallel 重建、rename 直接 d_move 挪进来），这些
+     * dentry 的 d_op 一律取自 sb->s_d_op，revalidate 问的是文件系统自己，规则
+     * 永远插不上手。把 s_d_op 也换成我们的版本，之后这个 sb 上新建的 dentry
+     * 无论谁建的，revalidate 都会先过一遍规则。没有 d_revalidate 的文件系统
+     * 本来就不在 dcache 里保留跨 lookup 的语义，不用动。 */
+    if (nm_sop->orig_sdops || !sb->s_d_op || !sb->s_d_op->d_revalidate) return;
+    nm_sop->orig_sdops = sb->s_d_op;
+    nm_sop->fake_sdops = *sb->s_d_op;
+    nm_sop->fake_sdops.d_revalidate = nm_sb_d_revalidate;
+    smp_store_release(&sb->s_d_op, &nm_sop->fake_sdops);
+    nm_debug("s_d_op hijacked for dev: 0x%x\n", sb->s_dev);
+}
+
 static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
 {
     struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op));
@@ -1564,6 +1624,7 @@ static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
             if (!sb_rdonly(sb) && !nm_is_pseudo_fs(sb))
                 nm_sop->fake_sop.sync_fs = nm_shutdown_sync_fs;
             smp_store_release(&sb->s_op, &nm_sop->fake_sop);
+            nm_install_sdops_hook(nm_sop);
             if (with_xattr) nm_install_export_hook(nm_sop);
         }
         list_add_tail_rcu(&nm_sop->list, &nm_sb_list);
@@ -1573,6 +1634,7 @@ static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
     } else {
         WRITE_ONCE(nm_sop->fake_sop.drop_inode, nm_hijacked_drop_inode);
         WRITE_ONCE(nm_sop->fake_sop.evict_inode, nm_hijacked_evict_inode);
+        nm_install_sdops_hook(nm_sop);
         nm_install_export_hook(nm_sop);
     }
 
@@ -1684,6 +1746,12 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
         if (unlikely((current_orig = smp_load_acquire(&iop->orig_dops)) != orig)) {
             if (current_orig == NULL) {
                 if (cmpxchg(&iop->orig_dops, NULL, NM_DOP_INITIALIZING) == NULL) {
+                    /* s_d_op 已经换过之后新建的 dentry，d_op 是 sb 级的 fake。
+                     * 透传目标必须落回文件系统真正的 dops，别把 fake 存进去——
+                     * 那样透传会绕回自己的 revalidate，无限递归。 */
+                    struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&dentry->d_sb->s_op));
+
+                    if (nm_sop && orig == &nm_sop->fake_sdops) orig = nm_sop->orig_sdops;
                     iop->fake_dops = *orig;
                     iop->fake_dops.d_revalidate = nm_d_revalidate;
                     smp_store_release(&iop->orig_dops, orig);
@@ -1711,15 +1779,27 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
  * 所以先把 d_op 换成本模块的版本（原实现留作回退），再让缓存失效。下一次
  * 解析要么经过注入的 d_revalidate，要么落到 __lookup_slow 进 lookup，两条
  * 路都会回到规则判断。
+ *
+ * inode 的 alias 链上可能还挂着别的同物 dentry（d_splice_alias 移进移出后
+ * 留下的），它们眼下不在 hash 里，但随时可能被移回来——一样换上我们的 d_op，
+ * 免得下一次借尸还魂的还是文件系统自己的 revalidate。
  */
 static void nm_evict_child(struct inode *dir, struct dentry *parent, const char *name, int len)
 {
-    struct dentry *child;
+    struct dentry *child, *alias;
 
     if (!dir || !parent) return;
     child = nm_hash_and_lookup(parent, &(struct qstr)QSTR_INIT(name, len));
     if (!child) return;
     nm_hijack_dentry_ops(dir, child, false);
+    if (child->d_inode) {
+        struct inode *inode = child->d_inode;
+
+        spin_lock(&inode->i_lock);
+        for_each_alias(alias, inode)
+            if (alias != child) nm_hijack_dentry_ops(dir, alias, false);
+        spin_unlock(&inode->i_lock);
+    }
     d_invalidate(child);
     d_drop(child);
     dput(child);
@@ -1737,7 +1817,13 @@ static void nm_clear_dops_sb(struct super_block *sb)
             const struct dentry_operations *dop, *orig = NULL;
             spin_lock(&dentry->d_lock);
             dop = dentry->d_op;
-            if (dop && dop->d_revalidate == nm_d_revalidate) {
+            if (dop && dop->d_revalidate == nm_sb_d_revalidate) {
+                const struct dentry_operations *orig_sdops = container_of(dop, struct nm_sop, fake_sdops)->orig_sdops;
+
+                dentry->d_op = orig_sdops;
+                if (!orig_sdops->d_revalidate)
+                    dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+            } else if (dop && dop->d_revalidate == nm_d_revalidate) {
                 if (dop != &nm_dops)
                     orig = nm_get_orig_dops(container_of(dop, struct nm_dir_ops, fake_dops));
                 if (orig) {
@@ -1776,6 +1862,8 @@ static void nm_unhook_superblock_locked(struct nm_sop *nm_sop)
         smp_store_release(&sb->s_op, nm_sop->orig_sop);
     if (nm_sop->orig_export_op && READ_ONCE(sb->s_export_op) == &nm_sop->fake_export_op)
         smp_store_release(&sb->s_export_op, nm_sop->orig_export_op);
+    if (nm_sop->orig_sdops && READ_ONCE(sb->s_d_op) == &nm_sop->fake_sdops)
+        smp_store_release(&sb->s_d_op, nm_sop->orig_sdops);
     if (nm_sop->fake_xattr && READ_ONCE(sb->s_xattr) == nm_sop->fake_xattr)
         smp_store_release((const struct xattr_handler ***)&sb->s_xattr, nm_sop->orig_xattr);
     list_del_rcu(&nm_sop->list);

@@ -124,6 +124,8 @@ struct nm_sop {
     const struct xattr_handler **fake_xattr;
     struct export_operations fake_export_op;
     const struct export_operations *orig_export_op;
+    const struct dentry_operations *orig_sdops;
+    struct dentry_operations fake_sdops;
     struct super_block *sb;
     struct rcu_head rcu;
     struct list_head list;
