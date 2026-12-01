@@ -623,6 +623,59 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     return ERR_PTR(-EOPNOTSUPP);
 }
 
+/*
+ * 最终分量上是否有对本 fsuid 生效的规则。命中时把 whiteout 的结论带回去，
+ * 规则自己拿到的引用在这里放掉——调用方只关心「命中没命中、是不是隐藏」。
+ */
+static bool nm_match_child_rule(struct inode *dir, const struct qstr *name, bool *whiteout)
+{
+    struct nm_rule_info rule_info = {0};
+    struct nm_dir_ops *nm_iop;
+    struct nm_leaf *leaf;
+    uid_t fsuid = current_fsuid().val;
+    bool matched = false;
+
+    *whiteout = false;
+    if (nm_is_uid_blocked(fsuid)) return false;
+
+    rcu_read_lock();
+    nm_iop = nm_get_nm_iop(rcu_dereference(dir->i_op));
+    if (nm_iop && (leaf = nm_find_leaf_in_dir(rcu_dereference(nm_iop->dir_node), name->name, name->len))) {
+        matched = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
+    }
+    rcu_read_unlock();
+    if (!matched) return false;
+
+    *whiteout = (rule_info.flags & NM_FLAG_WHITEOUT) != 0;
+    if (rule_info.r_path.dentry) path_put(&rule_info.r_path);
+    nm_dir_put(rule_info.this_dir);
+    nm_leaf_put(rule_info.leaf);
+    return true;
+}
+
+/*
+ * 创建路径不经过 lookup：FUSE 的 atomic_open 直接把 LOOKUP 请求发给守护进程，
+ * 再把要回来的 dentry 正实例化。规则没有插手的时机，被隐藏的名字就这么以真实
+ * 目录项的身份进了 dcache——此后 stat 全部命中缓存，问到的是文件系统自己的
+ * d_revalidate，隐藏彻底漏掉。
+ *
+ * 所以最终分量在这里再过一遍规则：whiteout 给 -ENOENT；其它命中（目录重定向）
+ * 返回 0，让 VFS 退回普通 lookup，由 nm_hijacked_lookup 负责物化。
+ */
+static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file,
+                                   unsigned int open_flag, umode_t create_mode)
+{
+    const struct inode_operations *iop = smp_load_acquire(&dir->i_op);
+    struct nm_dir_ops *nm_iop = nm_get_nm_iop(iop);
+    bool whiteout;
+
+    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout))
+        return whiteout ? -ENOENT : 0;
+    if (unlikely(!nm_iop || !nm_iop->orig_iop || !nm_iop->orig_iop->atomic_open))
+        return 0;
+    return nm_iop->orig_iop->atomic_open(dir, dentry, file, open_flag, create_mode);
+}
+
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
                            struct nm_dir_node *dir_node, bool native_view, bool opaque)
 {
@@ -1560,6 +1613,7 @@ static inline int nm_hijack_dir_ops(struct nm_dir_node *dir_node, struct inode *
         ops->fake_iop.rename = nm_hijacked_rename;
         ops->fake_iop.rmdir  = nm_hijacked_rmdir;
         if (iop->link) ops->fake_iop.link = nm_hijacked_link;
+        if (iop->atomic_open) ops->fake_iop.atomic_open = nm_hijacked_atomic_open;
     }
     if (fop) {
         ops->fake_fop = *fop;
@@ -2065,6 +2119,35 @@ static void nm_retire_array_locked(struct nm_rule_array *arr)
     schedule_work(&nm_reclaim_work);
 }
 
+/*
+ * 规则变过之后，dcache 里这个名字可能还留着按旧规则建出来的目录项：命中的
+ * 正 dentry 还挂在父下、没命中的负 dentry 记着「这里没东西」。代一变，
+ * d_revalidate 会把这些都判掉，但那要先有人访问——而这个 dentry 本身可能
+ * 压根没被我们接管过 d_op（规则下发之前就存在，或者由不经过 lookup 的
+ * atomic_open 建出来），它问的是文件系统自己的 revalidate，规则连插嘴的
+ * 机会都没有，隐藏就此永久失效。
+ *
+ * 每次规则落地都顺手把这一项从 dcache 里摘掉：一次哈希查找，代价可以忽略，
+ * 换来的是「重跑一遍下发脚本就能自愈」。虚拟父目录的子项由 lookup 现做，
+ * 没有可摘的缓存，直接跳过。
+ */
+static void nm_evict_published_child(struct nm_leaf *leaf)
+{
+    struct nm_dir_node *parent = leaf->parent_dir;
+    struct dentry *pinned;
+
+    if (!parent || !leaf->child_len || READ_ONCE(parent->owner)) return;
+
+    rcu_read_lock();
+    pinned = READ_ONCE(parent->pinned_dentry);
+    if (pinned) dget(pinned);
+    rcu_read_unlock();
+    if (!pinned) return;
+
+    nm_evict_child(d_backing_inode(pinned), pinned, nm_get_child_name(leaf), leaf->child_len);
+    dput(pinned);
+}
+
 static void nm_publish_rules_locked(struct nm_leaf *leaf, struct nm_rule_array *array, struct nm_rule_array *old)
 {
     struct nm_dir_node *parent = leaf->parent_dir;
@@ -2077,6 +2160,7 @@ static void nm_publish_rules_locked(struct nm_leaf *leaf, struct nm_rule_array *
     if (old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
     /* 规则内容变了，所有 dentry 上记的代一起作废，下一轮访问重新判定。 */
     nm_view_bump();
+    nm_evict_published_child(leaf);
 }
 
 static void nm_retire_leaf_locked(struct nm_leaf *leaf)
