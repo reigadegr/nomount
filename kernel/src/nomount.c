@@ -643,6 +643,17 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     struct inode *inode;
     struct dentry *res = ERR_PTR(rule_info->backing_child ? -ENOMEM : -ENODATA);
 
+    /*
+     * 到这里的 dentry 不一定新鲜。create/mkdir/rename 的最终分量走的是
+     * lookup_one_qstr_excl()，它命中的是负缓存里的哈希节点（我们自己在本函数
+     * 末尾 d_add(dentry, NULL) 缓存下来的那个）；mkdir 之后的影子物化又拿着
+     * 同一个 dentry 再进来一次。d_splice_alias() 一进门就
+     * BUG_ON(!d_unhashed(dentry))，d_add() 则会把同一个节点二次插进哈希链。
+     * 先把旧哈希摘掉，下面才谈得上「把这个名字变成正的」。
+     */
+    if (d_is_negative(dentry) && !d_unhashed(dentry))
+        d_drop(dentry);
+
     if (rule_info->r_path.dentry) {
         int err = nm_rebind_path(rule_info);
         if (err) goto negative_dentry;
