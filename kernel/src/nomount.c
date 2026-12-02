@@ -449,6 +449,10 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         return nm_drop_dentry(dentry, flags, weak);
 
     if (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) {
+        /* 负 dentry 的「这里没东西」只对当初建它的那个 fsuid 成立，而 dcache 全系统
+         * 共享：留在里面就把一个 uid 的隐藏扩散成所有身份都 ENOENT。 */
+        if (!inode)
+            return nm_drop_dentry(dentry, flags, weak);
         /* 有节点、但本 fsuid 一条规则都没命中，dentry 又是原文件系统的实体对象：
          * 该看到什么还是什么，和上一轮一样，打戳留住即可。 */
         if (!weak && !(orig_dops && orig_dops->d_revalidate)) {
