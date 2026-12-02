@@ -1458,6 +1458,25 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     return err;
 }
 
+/*
+ * 虚拟 inode 的权限检查转给背后那个真实 inode。
+ *
+ * 我们只拷贝了属性快照，而快照不是真相：FUSE 这类文件系统根本不在内核里判权限，
+ * mode/uid/gid 一律报成存储层的固定值（外置存储是 u0_aX:media_rw 0770），判决
+ * 在守护进程里。照快照跑 generic_permission 的话，请求者不是快照上的属主就直接
+ * EACCES——影子目录明明是它自己建的也进不去。有 permission 钩子就原样问过去，
+ * 没有（ext4 之类）才用通用逻辑，等价于改动前的行为。
+ */
+static int nm_permission(IDMAP_ARG struct inode *inode, int mask)
+{
+    struct nm_inode_info *info = READ_ONCE(inode->i_private);
+    struct inode *r_inode = info && info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
+
+    if (likely(r_inode && r_inode->i_op->permission))
+        return r_inode->i_op->permission(IDMAP_CALL r_inode, mask);
+    return generic_permission(IDMAP_CALL inode, mask);
+}
+
 static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struct delayed_call *done)
 {
     struct nm_inode_info *info = inode->i_private;
@@ -2009,6 +2028,7 @@ static const struct file_operations nm_file_fops = {
 };
 
 static const struct inode_operations nm_file_iops = {
+    .permission = nm_permission,
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
@@ -2029,6 +2049,7 @@ static const struct file_operations nm_dir_fops = {
 
 static const struct inode_operations nm_dir_iops = {
     .lookup = nm_dir_lookup,
+    .permission = nm_permission,
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
