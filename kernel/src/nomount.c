@@ -838,34 +838,44 @@ static struct inode *nm_virtual_real_dir(struct inode *dir)
  * 目录项的身份进了 dcache——此后 stat 全部命中缓存，问到的是文件系统自己的
  * d_revalidate，隐藏彻底漏掉。
  *
- * 所以最终分量在这里再过一遍规则：whiteout 给 -ENOENT；其它命中（目录重定向）
- * 返回 0，让 VFS 退回普通 lookup，由 nm_hijacked_lookup 负责物化。
+ * 所以最终分量在这里再过一遍规则：whiteout 且影子没建过给 -ENOENT；命中的名字
+ * 自己跑一遍 lookup 物化出来（影子目录、重定向落点都走这里）。
+ *
+ * 注意不能「回 0 让 VFS 退回普通 lookup」：atomic_open 回 0 的意思是「名字已经
+ * 查好了，文件留给调用方自己开」，VFS 只看 file->f_path.dentry 有没有填，没填
+ * 就是 WARN + EIO——open(2) 一个影子目录正好会撞上这条路。
  */
 static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file,
                                    unsigned int open_flag, umode_t create_mode)
 {
     const struct inode_operations *orig_iop = nm_get_real_iop(dir);
     struct nm_leaf *leaf = NULL;
+    struct dentry *res;
     bool whiteout;
 
-    if (nm_match_child_rule(dir, &dentry->d_name, &whiteout, &leaf)) {
-        int ret = -ENOENT;
-
-        if (!whiteout) {
-            ret = 0;
-        } else if (leaf && leaf->anchor.dentry && !nm_is_pseudo_fs(dir->i_sb)) {
-            /* 影子目录建出来之后这个名字对本 fsuid 就是存在的：退回普通
-             * lookup 让它物化出来，open 在目录上自然收 EISDIR。 */
-            struct dentry *child = nm_lookup_shadow(dentry->d_parent, &dentry->d_name, current_fsuid().val);
-
-            if (child) { dput(child); ret = 0; }
-        }
-        nm_leaf_put(leaf);
-        return ret;
+    if (!nm_match_child_rule(dir, &dentry->d_name, &whiteout, &leaf)) {
+        if (unlikely(!orig_iop || !orig_iop->atomic_open))
+            return 0;
+        return orig_iop->atomic_open(dir, dentry, file, open_flag, create_mode);
     }
-    if (unlikely(!orig_iop || !orig_iop->atomic_open))
-        return 0;
-    return orig_iop->atomic_open(dir, dentry, file, open_flag, create_mode);
+
+    if (whiteout) {
+        /* 影子目录建出来之后这个名字对本 fsuid 就是存在的：往下物化出来，
+         * open 在目录上自然收 EISDIR。没影子就是这个 uid 侧的不存在。 */
+        struct dentry *child = NULL;
+
+        if (leaf && leaf->anchor.dentry && !nm_is_pseudo_fs(dir->i_sb))
+            child = nm_lookup_shadow(dentry->d_parent, &dentry->d_name, current_fsuid().val);
+        if (!child) { nm_leaf_put(leaf); return -ENOENT; }
+        dput(child);
+    }
+    nm_leaf_put(leaf);
+
+    res = nm_hijacked_lookup(dir, dentry, 0);
+    if (IS_ERR(res))
+        return PTR_ERR(res);
+    file->f_path.dentry = dget(res ? res : dentry);
+    return 0;
 }
 
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
