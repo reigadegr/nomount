@@ -2380,6 +2380,18 @@ static void nm_clear_dops_sb(struct super_block *sb)
         spin_unlock(&inode->i_lock);
     }
     spin_unlock(&sb->s_inode_list_lock);
+
+    /*
+     * 上面只够得着挂在 inode alias 链上的 dentry。负 dentry 不在任何 inode 的
+     * 链表里，它们身上的 d_op 还指着本模块的 nm_dops/nm_dir_ops——这块内存在
+     * 模块卸载时就被内核收走了。之后谁再 stat 一下这些名字，就是从一个已经
+     * 释放的地址上取 d_revalidate 来调用：轻则判断乱来（规则明明在却不生效、
+     * 或者该隐藏的露出来），重则整机挂掉。
+     *
+     * 把这一代的 dcache 整个清一遍最省事：没人引用的 dentry 全部释放，悬空
+     * 指针跟着消失。热重载之后再推一遍规则就能正常工作，不用非得重启。
+     */
+    shrink_dcache_sb(sb);
 }
 
 static void nm_sop_rcu_free(struct rcu_head *head)
