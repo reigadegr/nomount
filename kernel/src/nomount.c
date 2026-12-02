@@ -507,6 +507,33 @@ static inline void nm_stamp_dentry(struct dentry *dentry, bool uid_sensitive,
 }
 
 /*
+ * 给「名下没有东西」这个结论也盖一个戳。
+ *
+ * nm_stamp_dentry() 不敢碰负 dentry 是有道理的：对普通目录项来说，负的意思
+ * 是「backing 里暂时没有」，而 backing 随时可能被别的进程补上同名文件，缓存
+ * 住就成了永久隐藏。但 whiteout 命中的负 dentry 不一样——它的意思是「这个
+ * 名字对本 uid 就不该存在」，backing 里出现什么都改变不了结论，唯一能让它
+ * 失效的只有本 uid 的影子被建出来，而那是我们自己干的活（nm_mkdir_whiteout
+ * 会先把戳抹掉）。
+ *
+ * 不盖这个戳的代价是可测的：负 dentry 走不了快路径，每次 stat 都要重新匹配
+ * 规则、再查一遍影子，实测比真的不存在的路径慢 160ns（1029 对 869）。同一
+ * 个目录下两条同样报 ENOENT 的路径，一条贵 18%，隐藏这件事就写在计时里了。
+ */
+static inline void nm_stamp_negative(struct dentry *dentry, bool uid_sensitive,
+                                     const struct dentry_operations *orig_dops)
+{
+    uid_t fsuid;
+
+    if (!dentry || IS_ERR(dentry) || READ_ONCE(dentry->d_inode)) return;
+    if (orig_dops && orig_dops->d_revalidate) return;
+    if (!NM_STAMP_HAS_UID && uid_sensitive) return;
+
+    fsuid = current_fsuid().val;
+    WRITE_ONCE(dentry->d_time, nm_view_stamp(nm_is_uid_blocked(fsuid), fsuid));
+}
+
+/*
  * dentry 上的 stamp 是否仍然代表当前视图。
  *
  * 代没变、blocked 态没变，说明规则集和身份都跟建视图时一样，绑定必然仍然
@@ -1834,7 +1861,16 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
         rcu_read_unlock();
 
-        if (orig_ok && nm_stamp_live(dentry, inode))
+        /*
+         * 虚拟 inode 的 dentry 不必受 orig_ok 约束：它已经不指向文件系统的
+         * 对象，交给 FUSE 的 revalidate 也没有意义（那边问的是另一个 dentry），
+         * 而 backing 有没有消失 nm_stamp_live() 自己会查。
+         * 不放开这一条，影子目录的每次 stat 都要跑完整一轮规则匹配——
+         * 实测 /sdcard/DNA 1927ns 对同目录普通子目录 1250ns，差 1.5 倍，
+         * 光看计时就知道这名字被接过手。
+         */
+        if (!(flags & LOOKUP_CREATE) &&
+            (orig_ok || (inode && nm_inode_is_virtual(inode))) && nm_stamp_live(dentry, inode))
             return 1;
     }
 
@@ -1904,7 +1940,13 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
             child = nm_lookup_shadow(dentry->d_parent, name, current_fsuid().val);
             if (child) { dput(child); return nm_drop_dentry(dentry, flags, weak); }
         }
-        nm_stamp_dentry(dentry, uid_sensitive, orig_dops);
+        /*
+         * 结论盖在负 dentry 上：本 uid 对这个名字就是 ENOENT，下一轮 stat
+         * 直接走 nm_stamp_live() 的快路径，不必再匹配规则、再查影子。
+         * 影子被建出来时 dentry 会被 VFS 直接实例化，那个戳到时候正好用来
+         * 确认「新建出来的这个东西还是当前视图该看到的」，所以不用先抹掉。
+         */
+        nm_stamp_negative(dentry, uid_sensitive, orig_dops);
         return 1;
     }
     if (match_rule) {
