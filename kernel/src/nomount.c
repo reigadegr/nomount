@@ -2818,7 +2818,16 @@ static void nm_evict_published_child(struct nm_leaf *leaf)
     struct nm_dir_node *parent = leaf->parent_dir;
     struct dentry *pinned;
 
-    if (!parent || !leaf->child_len || READ_ONCE(parent->owner)) return;
+    /*
+     * 这里原来还要求 parent->owner 为空，等于「父目录被虚拟化之后就不再驱逐」。
+     * 可父目录一旦有了第一个子项就会挂上 owner，之后下发的每一条规则都被跳过，
+     * 缓存里那些模块加载之前就建好的 dentry 永远换不上我们的 d_op——
+     * /sdcard/DNA 就是这么漏的：规则明明在（nm rule list 能看到），dcache 里
+     * 那个正 dentry 还是开机时 FUSE 建的、问的是 FUSE 自己的 revalidate，
+     * 我们连插嘴的机会都没有，ls 直接列出真实内容。
+     * 驱逐本身只是父目录下的一次哈希查找，虚拟化与否都得做。
+     */
+    if (!parent || !leaf->child_len) return;
 
     rcu_read_lock();
     pinned = READ_ONCE(parent->pinned_dentry);
@@ -3096,6 +3105,12 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         hash_add(nm_leaves_ht, &leaf->ht_node, leaf->v_hash);
         /* 新路径加入规则集：之前可能已经被当成「无规则」缓存过，作废重判。 */
         nm_view_bump();
+        /* 首次落地的规则同样要把 dcache 里那个同名 dentry 摘掉。它多半是模块
+         * 加载之前就建好的（开机时 /sdcard 早被读过了），d_op 还是文件系统
+         * 自己的，问不到我们；不摘掉，这条规则在本次开机里就是一张空文。
+         * 走 fresh 分支的规则一条都不会经过 nm_publish_rules_locked()，
+         * 所以这里必须自己叫一次。 */
+        nm_evict_published_child(leaf);
     } else {
         if (new_dir)
             smp_store_release(&new_dir->owner, leaf);
