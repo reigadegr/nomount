@@ -119,6 +119,45 @@ static bool nm_is_shadow_container(const char *name, int len)
 }
 
 /*
+ * 不拿 inode 锁解析 parent 下的一个名字。调用方可能正拿着这个目录的锁：
+ * mkdir 持写锁，readdir 和路径走查的慢查找都持读锁——6.2 起
+ * lookup_one_len_unlocked 实际会再拿一次读锁（名字里的 unlocked 骗人），
+ * 锁上叠锁就是死锁。语义对齐 lookup_one_qstr_excl：命中缓存先过
+ * revalidate，未命中交给文件系统自己的 lookup，fuse 的 d_add 会把
+ * dentry 挂进哈希。
+ */
+static struct dentry *nm_lookup_one_nolock(struct dentry *parent, const char *name, int len)
+{
+    struct inode *inode = d_inode(parent);
+    struct dentry *dentry, *old;
+    struct qstr q = QSTR_INIT(name, len);
+
+    if (!inode || !inode->i_op->lookup) return ERR_PTR(-ENOTDIR);
+    q.hash = full_name_hash(parent, name, len);
+    if (unlikely(parent->d_flags & DCACHE_OP_HASH)) {
+        if (parent->d_op->d_hash(parent, &q) < 0) return ERR_PTR(-EINVAL);
+    }
+
+    dentry = d_lookup(parent, &q);
+    if (dentry) {
+        /* fs/namei.c 里的 d_revalidate 是文件内内联，这里照抄一份语义：
+         * 有 revalidate 就问 dentry 自己的 dops（版本分叉交给
+         * nm_call_orig_revalidate），没有就视为有效。 */
+        int err = 1;
+
+        if (unlikely(dentry->d_flags & DCACHE_OP_REVALIDATE))
+            err = nm_call_orig_revalidate(dentry->d_op, d_inode(parent), &q, dentry, 0);
+        if (err > 0) return dentry;
+        if (!err) d_invalidate(dentry);
+        dput(dentry);
+    }
+    if (!(dentry = d_alloc(parent, &q))) return ERR_PTR(-ENOMEM);
+    old = inode->i_op->lookup(inode, dentry, 0);
+    if (unlikely(old)) { dput(dentry); dentry = old; }
+    return dentry;
+}
+
+/*
  * 找本 fsuid 的影子目录：容器和影子两次 dcache 查找，容器不存在时一次负缓存
  * 之后连慢路径都不走。影子还没建出来时返回 NULL。
  */
@@ -130,11 +169,11 @@ static struct dentry *nm_lookup_shadow(struct dentry *parent, const struct qstr 
 
     len = snprintf(buf, sizeof(buf), NM_SHADOW_PREFIX "%u", fsuid);
     if (unlikely(len >= sizeof(buf))) return NULL;
-    container = nm_lookup_one_len_unlocked(buf, parent, len);
+    container = nm_lookup_one_nolock(parent, buf, len);
     if (IS_ERR(container)) return NULL;
     if (!d_is_dir(container)) { dput(container); return NULL; }
 
-    child = nm_lookup_one_len_unlocked(name->name, container, name->len);
+    child = nm_lookup_one_nolock(container, name->name, name->len);
     dput(container);
     if (IS_ERR(child) || !d_is_dir(child)) {
         if (!IS_ERR(child)) dput(child);
@@ -976,7 +1015,7 @@ static int nm_mkdir_child(IDMAP_ARG const struct inode_operations *iop, struct i
     int err = -EEXIST;
 
     for (int retry = 0; retry < 2; retry++) {
-        child = nm_lookup_one_len_unlocked(name, parent, len);
+        child = nm_lookup_one_nolock(parent, name, len);
         if (IS_ERR(child)) return PTR_ERR(child);
         if (d_is_dir(child)) { *out = child; return 0; }
         if (d_is_positive(child)) { dput(child); return -EEXIST; }
