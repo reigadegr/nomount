@@ -1090,8 +1090,8 @@ static int nm_mkdir_whiteout(IDMAP_ARG struct inode *dir, struct dentry *dentry,
 
     *res = NULL;
     if (!orig_iop || !orig_iop->mkdir) return -EACCES;
-    /* anchor 没解析到说明真实路径本来就不存在，影子建了 lookup 也找不到它
-     * 的挂载点，保持「不存在」的结论。 */
+    /* anchor 现在是父目录（见 nm_resolve_anchor_locked），它都解析不到就确实
+     * 没地方落影子了。 */
     if (!leaf->anchor.dentry || nm_is_pseudo_fs(dir->i_sb)) return -ENOENT;
     /* 影子已经在了（上次 mkdir 建的，比如重启之后）：这个名字对本 fsuid
      * 就是存在的，按已存在回。 */
@@ -2652,15 +2652,35 @@ static void nm_resolve_anchor_locked(struct nm_leaf *leaf, bool take_children)
     struct inode *inode;
     struct nm_dir_ops *ops;
     struct nm_dir_node *dir;
+    char *slash, saved;
+    bool own = true;
 
-    if (kern_path(leaf->paths, LOOKUP_FOLLOW, &anchor)) return;
+    if (kern_path(leaf->paths, LOOKUP_FOLLOW, &anchor)) {
+        /*
+         * whiteout 的名字本来就可能不在盘上——那正是要藏的那个。拿它当锚点
+         * 会一路 NULL，最后 nm_mkdir_whiteout() 直接回 ENOENT，影子永远建不
+         * 出来，mkdir 每次都失败。退一步锚在父目录上：影子的容器本来就建在
+         * 它下面，父目录的挂载点才是影子该认的那个。
+         */
+        if (take_children || !(slash = strrchr(leaf->paths, '/'))) return;
+        saved = slash[1];
+        slash[1] = '\0';
+        if (kern_path(leaf->paths, LOOKUP_FOLLOW, &anchor)) {
+            slash[1] = saved;
+            return;
+        }
+        slash[1] = saved;
+        own = false;
+    }
     inode = d_backing_inode(anchor.dentry);
     if (!S_ISDIR(inode->i_mode)) {
         path_put(&anchor);
         return;
     }
 
-    leaf->v_ino = inode->i_ino;
+    /* 锚点是父目录时不能用它的 inode 号冒充目标：影子的 i_ino 得是自己
+     * 算出来的那一个，否则会和父目录撞号。 */
+    if (own) leaf->v_ino = inode->i_ino;
     d_drop(anchor.dentry);
     leaf->anchor = anchor;
 
