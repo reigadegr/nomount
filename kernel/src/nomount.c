@@ -2534,7 +2534,9 @@ static struct nm_leaf *nm_alloc_leaf(const char *path, u16 len, u32 hash)
     return leaf;
 }
 
-static void nm_resolve_anchor_locked(struct nm_leaf *leaf)
+/* take_children：目录规则的 anchor 还要认领目标目录自己的子规则节点；
+ * whiteout 规则没有那一层语义，只要 anchor 本身。 */
+static void nm_resolve_anchor_locked(struct nm_leaf *leaf, bool take_children)
 {
     struct path anchor;
     struct inode *inode;
@@ -2552,7 +2554,7 @@ static void nm_resolve_anchor_locked(struct nm_leaf *leaf)
     d_drop(anchor.dentry);
     leaf->anchor = anchor;
 
-    if (inode->i_op != &nm_dir_iops) {
+    if (take_children && inode->i_op != &nm_dir_iops) {
         ops = nm_get_nm_iop(smp_load_acquire(&inode->i_op));
         if (!ops) ops = nm_get_nm_fop(smp_load_acquire(&inode->i_fop));
         dir = ops ? ops->dir_node : NULL;
@@ -2878,8 +2880,10 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         goto out_rule;
     }
 
-    if (fresh && (new_rule.flags & NM_FLAG_IS_DIR))
-        nm_resolve_anchor_locked(leaf);
+    /* anchor 的挂载点和目标 dentry 是目录规则的拓扑基础，也是 whiteout 影子
+     * 解析（nm_lookup_shadow 的 r_path、容器所在的挂载）的前提。 */
+    if (fresh && (new_rule.flags & (NM_FLAG_IS_DIR | NM_FLAG_WHITEOUT)))
+        nm_resolve_anchor_locked(leaf, !(new_rule.flags & NM_FLAG_WHITEOUT));
 
     count = (old = rcu_dereference_protected(leaf->rules, lockdep_is_held(&nm_mutex))) ? old->count : 0;
 
