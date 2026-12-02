@@ -5,6 +5,7 @@
 #include <linux/cred.h>
 #include <linux/xattr.h>
 #include <linux/module.h>
+#include <linux/random.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -3410,6 +3411,12 @@ static struct key_type nm_key_type = {
 
 static int __init nomount_init(void)
 {
+    /*
+     * 视图代从一个随机值起步。d_time 上的戳活得比模块久，两代模块要是从同一个
+     * 数字开始数，上一次装载留下的结论就会在新模块里"合法"，表现为规则下发了
+     * 却不生效、非得重启。随机起点让这种撞车概率降到可以忽略。
+     */
+    atomic_set(&nm_view_gen, (get_random_u32() & 0x3FFFFFFFUL) | 1);
     int ret = register_key_type(&nm_key_type);
     if (ret)
         nm_err("Failed to register key type (err: %d)\n", ret);

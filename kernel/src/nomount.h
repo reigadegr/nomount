@@ -65,9 +65,15 @@ static struct nm_leaf *nm_retired_leaves;
  * 生产环境规则在开机时批量下发、之后不动，所以稳态必然命中。
  * 运行期改规则也能立刻生效：代变了，所有旧 stamp 一次性作废。
  *
- * 初值取 1 而不是 0，让 d_time 的 0（从没 stamp 过）天然不等于任何合法代。
+ * 初值必须每装载一次都不一样：d_time 是 dentry 自带的字段，模块卸载不会把它
+ * 归零，而 nm_view_gen 是模块自己的变量，卸载就没了。两边都从 1 开始数，第二次
+ * insmod 之后按同一套脚本推一遍规则，代数会走到和上一次一样的位置——上一次装载
+ * 时盖下的旧结论（比如「这条路径没有规则」）就正好对上了新的代，d_revalidate
+ * 的快路径直接放行，规则再怎么下发都不生效，只有重启才能好。
+ * nomount_init() 里会把它随机化，这里取 0 只是为了让「从没盖过戳」的 d_time
+ * 不撞上任何合法值。
  */
-static atomic_t nm_view_gen = ATOMIC_INIT(1);
+static atomic_t nm_view_gen = ATOMIC_INIT(0);
 
 static inline void nm_view_bump(void)
 {
