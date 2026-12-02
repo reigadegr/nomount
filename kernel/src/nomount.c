@@ -273,16 +273,42 @@ static inline void nm_view_bump(void)
     atomic_inc(&nm_view_gen);
 }
 
-static inline unsigned long nm_view_stamp(bool blocked)
+/* 32 位内核的 unsigned long 装不下 fsuid，只能退回「按 uid 区分的路径不缓存」。 */
+#define NM_STAMP_HAS_UID (BITS_PER_LONG >= 64)
+
+/*
+ * stamp 布局（64 位）：[63:32] fsuid  [31:1] 视图代  [0] blocked
+ *
+ * fsuid 必须进戳：一条路径配了多条按 uid 区分的规则时，不同 fsuid 该看到不同
+ * 内容，只按代缓存会让 A 判出来的结果被 B 复用。代取 31 位，回绕时跳过 0。
+ */
+static inline unsigned long nm_view_stamp(bool blocked, uid_t fsuid)
 {
-    return ((unsigned long)atomic_read(&nm_view_gen) << 1) | (blocked ? 1UL : 0UL);
+    unsigned long gen = (unsigned long)atomic_read(&nm_view_gen) & 0x7FFFFFFFUL;
+
+    if (!gen) gen = 1;
+#if NM_STAMP_HAS_UID
+    return ((unsigned long)fsuid << 32) | (gen << 1) | (blocked ? 1UL : 0UL);
+#else
+    return (gen << 1) | (blocked ? 1UL : 0UL);
+#endif
 }
 
-static inline void nm_stamp_dentry(struct dentry *dentry, bool uid_sensitive)
+static inline void nm_stamp_dentry(struct dentry *dentry, bool uid_sensitive,
+                                   const struct dentry_operations *orig_dops)
 {
-    if (!dentry || IS_ERR(dentry) || uid_sensitive || !READ_ONCE(dentry->d_inode))
+    uid_t fsuid;
+
+    if (!dentry || IS_ERR(dentry) || !READ_ONCE(dentry->d_inode))
         return;
-    WRITE_ONCE(dentry->d_time, nm_view_stamp(nm_is_uid_blocked(current_fsuid().val)));
+    /* 原文件系统可能拿 d_time 做自己的检查（FUSE auto_cache 之类），别占。 */
+    if (orig_dops && orig_dops->d_revalidate)
+        return;
+    if (!NM_STAMP_HAS_UID && uid_sensitive)
+        return;
+
+    fsuid = current_fsuid().val;
+    WRITE_ONCE(dentry->d_time, nm_view_stamp(nm_is_uid_blocked(fsuid), fsuid));
 }
 
 /* 负 dentry 从不打戳：它记的「这里没东西」挡不住 backing 里新建同名文件，必须
@@ -292,8 +318,10 @@ static bool nm_stamp_live(struct dentry *dentry, struct inode *inode)
     unsigned long stamp = READ_ONCE(dentry->d_time);
     struct nm_inode_info *info;
     struct dentry *backing;
+    uid_t fsuid;
 
-    if (!inode || !stamp || stamp != nm_view_stamp(nm_is_uid_blocked(current_fsuid().val)))
+    fsuid = current_fsuid().val;
+    if (!inode || !stamp || stamp != nm_view_stamp(nm_is_uid_blocked(fsuid), fsuid))
         return false;
     if (!nm_inode_is_virtual(inode))
         return true;
@@ -384,9 +412,9 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                            bound->dir_node ? smp_load_acquire(&bound->dir_node->owner) : NULL;
     if (!leaf || leaf->parent_dir != parent_dir || !nm_child_matches(leaf, name->name, name->len) || !rcu_access_pointer(leaf->rules))
         leaf = nm_find_leaf_in_dir(parent_dir, name->name, name->len);
+    if (leaf) uid_sensitive = nm_leaf_uid_sensitive(leaf);
     if (leaf && !(uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val))) && (rule = nm_select_rule(leaf, fsuid))) {
         has_rule = true;
-        uid_sensitive = nm_leaf_uid_sensitive(leaf);
         if (rule->flags & NM_FLAG_WHITEOUT)
             whiteout = true;
         else if (inode && nm_inode_is_virtual(inode)) {
@@ -397,16 +425,16 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
     }
 
-    if (!has_rule) orig_dops = nm_get_orig_dops(iop);
+    orig_dops = nm_get_orig_dops(iop);
     rcu_read_unlock();
 
-    /* 代与 blocked 态都没变，上一轮建好的视图原样成立。 */
-    if (!weak && nm_stamp_live(dentry, inode))
+    /* 代、fsuid、blocked 态都没变，上一轮建好的视图原样成立。 */
+    if (!weak && !(orig_dops && orig_dops->d_revalidate) && nm_stamp_live(dentry, inode))
         return 1;
 
     if (whiteout && !inode) return weak ? 0 : 1;
     if (match_rule) {
-        nm_stamp_dentry(dentry, uid_sensitive);
+        nm_stamp_dentry(dentry, uid_sensitive, NULL);
         return 1;
     }
     if (!has_rule && inode && nm_inode_is_virtual(inode)) {
@@ -415,8 +443,17 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
             return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags, weak);
     }
 
-    if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) || (inode && nm_inode_is_virtual(inode)))
+    if (has_rule || (inode && nm_inode_is_virtual(inode)))
         return nm_drop_dentry(dentry, flags, weak);
+
+    if (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) {
+        /* 有 leaf、但本 fsuid 一条规则都没命中，dentry 又是原文件系统的实体对象：
+         * 该看到什么还是什么，和上一轮一样，打戳留住即可。 */
+        if (!weak && !(orig_dops && orig_dops->d_revalidate)) {
+            nm_stamp_dentry(dentry, uid_sensitive, orig_dops);
+            return 1;
+        }
+    }
     return nm_call_orig_revalidate(orig_dops, parent_inode, name, dentry, flags);
 }
 
@@ -521,7 +558,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     res = d_splice_alias(inode, dentry);
     if (!IS_ERR(res)) {
         nm_hijack_dentry_ops(dir, res ? res : dentry, true);
-        nm_stamp_dentry(res ? res : dentry, rule_info->uid_sensitive);
+        nm_stamp_dentry(res ? res : dentry, rule_info->uid_sensitive, NULL);
     }
     if (info) return res;
     goto out;
@@ -686,7 +723,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     struct nm_rule_info rule_info = {0};
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
-    bool found = false, has_leaf = false;
+    bool found = false, has_leaf = false, uid_sensitive = false;
 
     rcu_read_lock();
     orig_iop = rcu_dereference(dir->i_op);
@@ -697,6 +734,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         has_leaf = leaf != NULL;
         if (has_leaf) {
             uid_t fsuid = current_fsuid().val;
+            uid_sensitive = nm_leaf_uid_sensitive(leaf);
             if (likely(!nm_is_uid_blocked(fsuid))) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
         }
     }
@@ -707,8 +745,11 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
 
     if (likely(orig_iop && orig_iop->lookup)) {
         target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;
-        if (likely(!IS_ERR(target)) && has_leaf && !nm_is_pseudo_fs(dir->i_sb))
+        if (likely(!IS_ERR(target)) && has_leaf && !nm_is_pseudo_fs(dir->i_sb)) {
             nm_hijack_dentry_ops(dir, target, false);
+            /* 原 dops 是上一步才记下的，必须在这之后取。 */
+            nm_stamp_dentry(target, uid_sensitive, nm_get_orig_dops(nm_iop));
+        }
         return res;
     }
     return ERR_PTR(-EOPNOTSUPP);
