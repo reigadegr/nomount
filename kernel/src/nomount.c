@@ -1003,6 +1003,7 @@ static int nm_hijacked_rmdir(struct inode *dir, struct dentry *dentry)
     const struct inode_operations *orig_iop;
     struct inode *inode = d_inode(dentry);
     struct nm_inode_info *info;
+    int err;
 
     if (inode && nm_inode_is_virtual(inode)) {
         struct dentry *shadow;
@@ -1018,7 +1019,13 @@ static int nm_hijacked_rmdir(struct inode *dir, struct dentry *dentry)
             struct inode *container = d_inode(shadow->d_parent);
 
             if (!container->i_op->rmdir) return -EPERM;
-            return container->i_op->rmdir(container, shadow);
+            if ((err = container->i_op->rmdir(container, shadow))) return err;
+            /* 我们直接调的是文件系统的 ->rmdir，不是 vfs_rmdir：少了它在 VFS
+             * 层做的 d_delete。不补这一步，影子已经不在盘上了，dcache 里那个
+             * 正 dentry 还在——名字会「复活」一段时间，紧接着再 mkdir 还会被
+             * 预检判成 EEXIST。 */
+            d_delete(shadow);
+            return 0;
         }
         return -EPERM;
     }
