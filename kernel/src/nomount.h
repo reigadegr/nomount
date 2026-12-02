@@ -144,6 +144,7 @@ struct nm_leaf {
 struct nm_rule_info {
     u16 flags;
     bool backing_child;
+    bool uid_sensitive;
     unsigned long v_ino;
     unsigned long key;
     struct path r_path;

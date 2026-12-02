@@ -73,6 +73,12 @@ static struct nm_rule *nm_select_rule(struct nm_leaf *leaf, unsigned int uid)
     return fallback;
 }
 
+static __always_inline bool nm_leaf_uid_sensitive(struct nm_leaf *leaf)
+{
+    struct nm_rule_array *arr = rcu_dereference(leaf->rules);
+    return arr && arr->uid_count;
+}
+
 static struct nm_leaf *nm_find_leaf_in_dir(struct nm_dir_node *dir_node, const char *name, size_t len)
 {
     struct nm_child_array *children;
@@ -103,6 +109,7 @@ static bool nm_resolve_rule_from_leaf(struct nm_leaf *leaf, uid_t fsuid, struct 
 
     out->flags = rule->flags;
     out->v_ino = leaf->v_ino;
+    out->uid_sensitive = nm_leaf_uid_sensitive(leaf);
     out->r_path = rule->r_path;
     out->this_dir = (rule->flags & NM_FLAG_IS_DIR) ? leaf->this_dir : NULL;
     out->key = (unsigned long)(out->this_dir ? (void *)out->this_dir : (void *)leaf);
@@ -170,6 +177,18 @@ static __always_inline bool nm_backing_name_matches(struct dentry *dentry, struc
 }
 
 /** Inode attribute helpers **/
+/* 两条路径是否指同一条。rebind 之后 r_path 换成了新查出来的 dentry，规则里还是
+ * 旧指针，只认指针相等会让它永久失配、每轮重建一次。 */
+static bool nm_path_same(const struct path *a, const struct path *b)
+{
+    const struct dentry *da = a->dentry, *db = b->dentry;
+
+    if (da == db) return true;
+    if (!da || !db) return false;
+    return da->d_parent == db->d_parent && da->d_name.len == db->d_name.len &&
+           !memcmp(da->d_name.name, db->d_name.name, da->d_name.len);
+}
+
 static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
 {
     return !r_inode || nm_inode_is_new(inode) || (inode->i_mode == nm_visible_mode(r_inode->i_mode) && uid_eq(inode->i_uid, r_inode->i_uid) && gid_eq(inode->i_gid, r_inode->i_gid));
@@ -180,7 +199,7 @@ static bool nm_inode_matches_binding(struct inode *inode, const struct path *pat
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct inode *r_inode;
 
-    if (!info || info->node != node || !path_equal(&info->r_path, path) || (node && info->opaque != opaque))
+    if (!info || info->node != node || !nm_path_same(&info->r_path, path) || (node && info->opaque != opaque))
         return false;
     r_inode = path->dentry ? d_backing_inode(path->dentry) : NULL;
     return nm_inode_matches_attrs(inode, r_inode);
@@ -195,14 +214,8 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
     if (!info || info->backing_child || inode->i_op != &nm_file_iops || info->opaque)
         return false;
     d = READ_ONCE(info->r_path.dentry);
-    if (!d || nm_backing_gone(d))
+    if (!d || nm_backing_gone(d) || !nm_path_same(&info->r_path, &rule->r_path))
         return false;
-    if (d != rule->r_path.dentry) {
-        struct dentry *rd = rule->r_path.dentry;
-        if (d->d_parent != rd->d_parent || d->d_name.len != rd->d_name.len ||
-            memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len))
-            return false;
-    }
     r_inode = d_backing_inode(d);
     return nm_inode_matches_attrs(inode, r_inode);
 }
@@ -248,6 +261,50 @@ static inline void nm_destroy_hijacked_inode(struct inode *inode)
 }
 
 /** Dentry revalidation **/
+/*
+ * 视图代：规则集、uid 集合、隔离开关每变一次 +1。dentry 的 d_time 记下建视图
+ * 时的代与当时的 blocked 态（最低位），代没变就不必丢弃重建。初值取 1，让
+ * 从未打过戳的 0 不等于任何合法代。
+ */
+static atomic_t nm_view_gen = ATOMIC_INIT(1);
+
+static inline void nm_view_bump(void)
+{
+    atomic_inc(&nm_view_gen);
+}
+
+static inline unsigned long nm_view_stamp(bool blocked)
+{
+    return ((unsigned long)atomic_read(&nm_view_gen) << 1) | (blocked ? 1UL : 0UL);
+}
+
+static inline void nm_stamp_dentry(struct dentry *dentry, bool uid_sensitive)
+{
+    if (!dentry || IS_ERR(dentry) || uid_sensitive || !READ_ONCE(dentry->d_inode))
+        return;
+    WRITE_ONCE(dentry->d_time, nm_view_stamp(nm_is_uid_blocked(current_fsuid().val)));
+}
+
+/* 负 dentry 从不打戳：它记的「这里没东西」挡不住 backing 里新建同名文件，必须
+ * 回慢路径重新查。 */
+static bool nm_stamp_live(struct dentry *dentry, struct inode *inode)
+{
+    unsigned long stamp = READ_ONCE(dentry->d_time);
+    struct nm_inode_info *info;
+    struct dentry *backing;
+
+    if (!inode || !stamp || stamp != nm_view_stamp(nm_is_uid_blocked(current_fsuid().val)))
+        return false;
+    if (!nm_inode_is_virtual(inode))
+        return true;
+
+    rcu_guard();
+    if (!(info = rcu_dereference(inode->i_private)) || !(backing = info->r_path.dentry))
+        return true;
+    /* backing 被删要重绑；它自己带 d_revalidate 的，结论得由它下。 */
+    return !nm_backing_gone(backing) && !(READ_ONCE(backing->d_flags) & DCACHE_OP_REVALIDATE);
+}
+
 static __always_inline int nm_revalidate_backing_child(struct inode *parent_inode, struct inode *inode,
                                        const struct qstr *name, struct dentry *dentry,
                                        struct nm_inode_info *info, unsigned int flags, bool weak)
@@ -306,7 +363,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
-    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
+    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false, uid_sensitive = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -329,6 +386,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         leaf = nm_find_leaf_in_dir(parent_dir, name->name, name->len);
     if (leaf && !(uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val))) && (rule = nm_select_rule(leaf, fsuid))) {
         has_rule = true;
+        uid_sensitive = nm_leaf_uid_sensitive(leaf);
         if (rule->flags & NM_FLAG_WHITEOUT)
             whiteout = true;
         else if (inode && nm_inode_is_virtual(inode)) {
@@ -342,8 +400,15 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (!has_rule) orig_dops = nm_get_orig_dops(iop);
     rcu_read_unlock();
 
+    /* 代与 blocked 态都没变，上一轮建好的视图原样成立。 */
+    if (!weak && nm_stamp_live(dentry, inode))
+        return 1;
+
     if (whiteout && !inode) return weak ? 0 : 1;
-    if (match_rule) return 1;
+    if (match_rule) {
+        nm_stamp_dentry(dentry, uid_sensitive);
+        return 1;
+    }
     if (!has_rule && inode && nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = READ_ONCE(inode->i_private);
         if (info && info->backing_child)
@@ -454,8 +519,10 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         nm_refresh_binding(inode, &rule_info->r_path);
     }
     res = d_splice_alias(inode, dentry);
-    if (!IS_ERR(res))
+    if (!IS_ERR(res)) {
         nm_hijack_dentry_ops(dir, res ? res : dentry, true);
+        nm_stamp_dentry(res ? res : dentry, rule_info->uid_sensitive);
+    }
     if (info) return res;
     goto out;
 
@@ -1763,6 +1830,7 @@ static void nm_publish_rules_locked(struct nm_leaf *leaf, struct nm_rule_array *
     rcu_assign_pointer(leaf->rules, array);
     if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
+    nm_view_bump();
 }
 
 static void nm_retire_array_locked(struct nm_rule_array *arr)
@@ -1781,6 +1849,7 @@ static void nm_retire_leaf_locked(struct nm_leaf *leaf)
     nm_retired_leaves = leaf;
     if (array != &nm_virtual_parent_rules) nm_retire_array_locked(array);
     else schedule_work(&nm_reclaim_work);
+    nm_view_bump();
 }
 
 static struct nm_dir_node *nm_detach_leaf_locked(struct nm_leaf *leaf)
@@ -2152,6 +2221,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
             return err;
         }
         hash_add(nm_leaves_ht, &leaf->ht_node, leaf->v_hash);
+        nm_view_bump();
     } else {
         if (new_dir)
             smp_store_release(&new_dir->owner, leaf);
@@ -2304,6 +2374,7 @@ static void nm_clear_state(int clear_flags)
     }
     if (clear_flags & NM_CLEAR_EXIT) nm_restore_superblocks();
     mutex_unlock(&nm_mutex);
+    nm_view_bump();
 }
 
 /*** UIDs Array RCU Management ***/
@@ -2331,6 +2402,7 @@ static __always_inline int nm_uid_add(uid_t target)
     nm_uid_bloom_set(new_arr, target);
     rcu_assign_pointer(nm_uids, new_arr);
     if (old) kfree_rcu(old, rcu);
+    nm_view_bump();
     return 0;
 }
 
@@ -2355,6 +2427,7 @@ static __always_inline int nm_uid_del(uid_t target)
 
     rcu_assign_pointer(nm_uids, new_arr);
     kfree_rcu(old, rcu);
+    nm_view_bump();
     return 0;
 }
 
@@ -2448,6 +2521,7 @@ static int nm_process_payload(unsigned long user_addr)
 
         case NM_CMD_BLOCK_ISOLATED_UIDS:
             WRITE_ONCE(nm_block_isolated_uids, payload->arg1 != 0);
+            nm_view_bump();
             break;
 
         case NM_CMD_GET_ISOLATED_STATE:
