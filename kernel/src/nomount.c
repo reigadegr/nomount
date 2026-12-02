@@ -110,8 +110,12 @@ static bool nm_backing_gone(struct dentry *d)
     return !inode || inode->i_nlink == 0;
 }
 
-/* 隐藏名字上 mkdir 建出来的目录（影子）落在同级容器里，容器按 uid 区分。 */
-#define NM_SHADOW_PREFIX ".nomount-"
+/*
+ * 隐藏名字上 mkdir 建出来的目录（影子）落在同级容器里，容器按 uid 区分。
+ * 容器不用点前缀：外置存储根目录的点开头目录会被 MediaProvider 慢速处理、
+ * 事后还会被它的清理策略删掉，内核侧只剩下对不上的僵尸正 dentry。
+ */
+#define NM_SHADOW_PREFIX "nomount.shadow-"
 
 static bool nm_is_shadow_container(const char *name, int len)
 {
@@ -1071,6 +1075,16 @@ static int nm_mkdir_whiteout(IDMAP_ARG struct inode *dir, struct dentry *dentry,
     if (len >= sizeof(buf)) return -ENAMETOOLONG;
 
     if ((err = nm_mkdir_child(IDMAP_CALL orig_iop, dir, dentry->d_parent, buf, len, 0700, &container))) return err;
+    {
+        struct dentry *nomedia;
+
+        /* 非点名的容器躲不开媒体库扫描，影子里的内容是建影子那个 uid 自己
+         * 的东西，不能进别的相册。空目录的 .nomedia 一样生效。 */
+        err = nm_mkdir_child(IDMAP_CALL container->d_inode->i_op, container->d_inode, container,
+                             ".nomedia", sizeof(".nomedia") - 1, 0700, &nomedia);
+        if (err && err != -EEXIST) { dput(container); return err; }
+        if (!err) dput(nomedia);
+    }
     err = nm_mkdir_child(IDMAP_CALL container->d_inode->i_op, container->d_inode, container,
                          dentry->d_name.name, dentry->d_name.len, mode, &child);
     if (err) { dput(container); return err; }
