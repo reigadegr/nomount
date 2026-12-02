@@ -1610,6 +1610,12 @@ static int nm_dir_unlink(struct inode *dir, struct dentry *dentry)
 
     if (victim && nm_inode_is_virtual(victim)) return -EPERM;
     if (!r_dir || !r_dir->i_op->unlink) return -EPERM;
+    /*
+     * 这里只是把作业转交给真实目录，外层仍然是 vfs_unlink：它拿到 0 之后
+     * 会 d_delete_notify()，那个函数先 ihold(d_inode(dentry)) 再 d_delete。
+     * 所以 dentry 必须保持「正」的样子交回去——谁先把它 d_delete 了，
+     * 谁就把 d_inode 清成 NULL，VFS 接着就在 ihold 里解引用空指针。
+     */
     return r_dir->i_op->unlink(r_dir, dentry);
 }
 
@@ -1619,6 +1625,8 @@ static int nm_dir_rmdir(struct inode *dir, struct dentry *dentry)
 
     if (victim && nm_inode_is_virtual(victim)) return -EPERM;
     if (!r_dir || !r_dir->i_op->rmdir) return -EPERM;
+    /* 同上：vfs_rmdir 回来要 d_delete_notify()，而且它紧接着还会写
+     * dentry->d_inode->i_flags |= S_DEAD，dentry 不能提前变负。 */
     return r_dir->i_op->rmdir(r_dir, dentry);
 }
 
