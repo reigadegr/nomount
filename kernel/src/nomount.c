@@ -2308,7 +2308,8 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
  */
 static void nm_evict_child(struct inode *dir, struct dentry *parent, const char *name, int len)
 {
-    struct dentry *child, *alias;
+    struct dentry *child, *alias, *aliases[8];
+    int n = 0, i;
 
     if (!dir || !parent) return;
     child = nm_hash_and_lookup(parent, &(struct qstr)QSTR_INIT(name, len));
@@ -2317,10 +2318,22 @@ static void nm_evict_child(struct inode *dir, struct dentry *parent, const char 
     if (child->d_inode) {
         struct inode *inode = child->d_inode;
 
+        /*
+         * alias 链要在 i_lock 下才能走，但换 d_op 必须抢 dentry->d_lock。
+         * 而实例化那边（__d_instantiate）拿锁的顺序正好相反——d_lock 再
+         * i_lock。攥着 i_lock 去抢 d_lock，撞上一次就是两个 CPU 一起卡死：
+         * 一条规则下发就能把整机拖住。所以这里只把 alias 引用抄出来，
+         * 松手之后再干正事。
+         */
         spin_lock(&inode->i_lock);
         for_each_alias(alias, inode)
-            if (alias != child) nm_hijack_dentry_ops(dir, alias, false);
+            if (alias != child && n < ARRAY_SIZE(aliases))
+                aliases[n++] = dget(alias);
         spin_unlock(&inode->i_lock);
+        for (i = 0; i < n; i++) {
+            nm_hijack_dentry_ops(dir, aliases[i], false);
+            dput(aliases[i]);
+        }
     }
     d_invalidate(child);
     d_drop(child);
