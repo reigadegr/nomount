@@ -731,7 +731,15 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     rcu_read_unlock();
 
     if (found) {
-        if (shadow_leaf && shadow_leaf->anchor.dentry && !nm_is_pseudo_fs(dir->i_sb)) {
+        /*
+         * 创建路径（mkdir / open(O_CREAT)）要的是「这个名字此刻不存在」这个
+         * 答案，别把影子物化出来。filename_create() 拿到正 dentry 就直接
+         * -EEXIST 掉，连 i_op->mkdir 都不调——又一次把要藏的存在性说漏了。
+         * 让 dentry 落成负的，下游 nm_hijacked_mkdir()/atomic_open() 才好把
+         * 「影子已经在了」当成创建成功来处理。
+         */
+        if (shadow_leaf && !(flags & LOOKUP_CREATE) &&
+            shadow_leaf->anchor.dentry && !nm_is_pseudo_fs(dir->i_sb)) {
             struct dentry *child;
 
             /*
@@ -1093,11 +1101,14 @@ static int nm_mkdir_whiteout(IDMAP_ARG struct inode *dir, struct dentry *dentry,
     /* anchor 现在是父目录（见 nm_resolve_anchor_locked），它都解析不到就确实
      * 没地方落影子了。 */
     if (!leaf->anchor.dentry || nm_is_pseudo_fs(dir->i_sb)) return -ENOENT;
-    /* 影子已经在了（上次 mkdir 建的，比如重启之后）：这个名字对本 fsuid
-     * 就是存在的，按已存在回。 */
+    /* 影子已经在了（上次 mkdir 建的，或重启之前留下的）。对被隐藏的 uid
+     * 来说这个名字「本来就不存在」，它每次 mkdir 都该像第一次那样成功：
+     * 回 0 并把影子物化出来。回 EEXIST 等于反手告诉调用方「这东西其实是
+     * 存在的」，正准备藏的那条信息就这么漏了出去。 */
     if ((child = nm_lookup_shadow(dentry->d_parent, &dentry->d_name, current_fsuid().val))) {
         dput(child);
-        return -EEXIST;
+        *res = nm_hijacked_lookup(dir, dentry, 0);
+        return IS_ERR(*res) ? PTR_ERR(*res) : 0;
     }
     len = snprintf(buf, sizeof(buf), NM_SHADOW_PREFIX "%u", current_fsuid().val);
     if (len >= sizeof(buf)) return -ENAMETOOLONG;
