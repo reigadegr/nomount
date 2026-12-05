@@ -572,6 +572,19 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     goto out;
 
 negative_dentry:
+    /*
+     * 这个名字在盘上可能已经是个正 dentry：别的 fsuid 刚看过，或者子项早就
+     * 建在它下面。d_add(dentry, NULL) 会把 inode 一并抹掉，那些子项的
+     * d_parent 跟着变负，它们的 .. 再也回不来。原样留给它的主人，只回 ENOENT。
+     */
+    if (!d_is_negative(dentry)) {
+        d_drop(dentry);
+        res = ERR_PTR(-ENOENT);
+        goto out;
+    }
+    /* 负缓存的哈希节点会被 create/mkdir 的最终分量复用进来，d_add 前先摘掉。 */
+    if (!d_in_lookup(dentry) && !d_unhashed(dentry))
+        d_drop(dentry);
     nm_hijack_dentry_ops(dir, dentry, true);
     d_add(dentry, NULL);
     res = NULL;
