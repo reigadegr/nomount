@@ -55,6 +55,7 @@ static DEFINE_MUTEX(nm_mutex);
 static LIST_HEAD(nm_sb_list);
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
+static atomic_t nm_rcu_pending = ATOMIC_INIT(0);
 static bool nm_shutdown_released;
 
 static void nm_reclaim(struct work_struct *work);

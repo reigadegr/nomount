@@ -225,12 +225,15 @@ static void nm_node_rcu_free(struct rcu_head *head)
     kfree(rcu_dereference_raw(node->children));
     nm_node_put(node->parent);
     kfree(node);
+    atomic_dec(&nm_rcu_pending);
 }
 
 static void nm_node_put(struct nm_node *node)
 {
-    if (node && atomic_dec_and_test(&node->refs))
+    if (node && atomic_dec_and_test(&node->refs)) {
+        atomic_inc(&nm_rcu_pending);
         call_rcu(&node->rcu, nm_node_rcu_free);
+    }
 }
 
 static inline void nm_destroy_virtual_inode(struct inode *inode)
@@ -2666,7 +2669,10 @@ static void __exit nomount_exit(void)
     unregister_key_type(&nm_key_type);
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
     flush_work(&nm_reclaim_work);
-    rcu_barrier();
+    /* 父节点的最后一次 put 发生在子节点的回调里，新入队的回调排在本次
+     * barrier 的回调之后，一轮只收一代；代数就是树深，收到没有为止。 */
+    while (atomic_read(&nm_rcu_pending))
+        rcu_barrier();
     nm_info("Unloaded successfully\n");
 }
 
