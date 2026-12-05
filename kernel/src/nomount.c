@@ -341,7 +341,7 @@ static bool nm_stamp_live(struct dentry *dentry, struct inode *inode)
 
 static __always_inline int nm_revalidate_backing_child(struct inode *parent_inode, struct inode *inode,
                                        const struct qstr *name, struct dentry *dentry,
-                                       struct nm_inode_info *info, unsigned int flags, bool weak)
+                                       struct nm_inode_info *info, unsigned int flags)
 {
     struct nm_inode_info *pinfo = READ_ONCE(parent_inode->i_private);
     struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
@@ -350,7 +350,7 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     unsigned int hash;
     bool valid;
 
-    if (!backing_parent) return nm_drop_dentry(dentry, flags, weak);
+    if (!backing_parent) return nm_drop_dentry(dentry, flags);
     if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
         goto slow_lookup;
 
@@ -375,7 +375,7 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
     if (ret > 0) {
         if (pinned != READ_ONCE(info->r_path.dentry)) goto slow_lookup;
         valid = d_is_positive(pinned) && nm_inode_matches_attrs(inode, d_backing_inode(pinned));
-        return valid ? 1 : nm_drop_dentry(dentry, flags, weak);
+        return valid ? 1 : nm_drop_dentry(dentry, flags);
     }
     if (flags & LOOKUP_RCU) return -ECHILD;
     if (ret < 0) return ret;
@@ -387,7 +387,7 @@ slow_lookup:
     if (IS_ERR(backing)) return PTR_ERR(backing);
     valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, d_inode(backing));
     dput(backing);
-    return valid ? 1 : nm_drop_dentry(dentry, flags, weak);
+    return valid ? 1 : nm_drop_dentry(dentry, flags);
 }
 
 static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags, bool weak)
@@ -445,17 +445,17 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (!has_rule && inode && nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = READ_ONCE(inode->i_private);
         if (info && info->backing_child)
-            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags, weak);
+            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
     }
 
     if (has_rule || (inode && nm_inode_is_virtual(inode)))
-        return nm_drop_dentry(dentry, flags, weak);
+        return nm_drop_dentry(dentry, flags);
 
     if (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) {
         /* 负 dentry 的「这里没东西」只对当初建它的那个 fsuid 成立，而 dcache 全系统
          * 共享：留在里面就把一个 uid 的隐藏扩散成所有身份都 ENOENT。 */
         if (!inode)
-            return nm_drop_dentry(dentry, flags, weak);
+            return nm_drop_dentry(dentry, flags);
         /* 有节点、但本 fsuid 一条规则都没命中，dentry 又是原文件系统的实体对象：
          * 该看到什么还是什么，和上一轮一样，打戳留住即可。 */
         if (!weak && !(orig_dops && orig_dops->d_revalidate)) {

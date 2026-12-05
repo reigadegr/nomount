@@ -549,11 +549,16 @@ static bool nm_is_kernfs(struct super_block *sb)
     }
 }
 
-static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags, bool weak)
+/*
+ * weak revalidate 只能回答「这个 dentry 还能不能信」。答 -ESTALE 会被
+ * complete_walk 原样交给用户态：走 .. 或经 mountpoint 回来时，父目录明明
+ * 还在，应用却拿到 Stale NFS file handle。失效一律答 0，让 VFS 自己摘掉。
+ */
+static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags)
 {
     if (flags & LOOKUP_RCU) return -ECHILD;
     d_drop(dentry);
-    return weak ? -ESTALE : 0;
+    return 0;
 }
 
 /* RCU read lock scope guard */
