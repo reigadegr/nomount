@@ -370,6 +370,7 @@ static bool nm_stamp_live(struct dentry *dentry, struct inode *inode)
 {
     unsigned long stamp = READ_ONCE(dentry->d_time);
     struct nm_inode_info *info;
+    struct inode *r_inode;
     struct dentry *backing;
     uid_t fsuid;
 
@@ -380,10 +381,14 @@ static bool nm_stamp_live(struct dentry *dentry, struct inode *inode)
         return true;
 
     rcu_guard();
-    if (!(info = rcu_dereference(inode->i_private)) || !(backing = info->r_path.dentry))
+    if (!(info = rcu_dereference(inode->i_private)))
         return true;
     /* backing 被删要重绑；它自己带 d_revalidate 的，结论得由它下。 */
-    return !nm_backing_gone(backing) && !(READ_ONCE(backing->d_flags) & DCACHE_OP_REVALIDATE);
+    if (!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink)
+        return false;
+    if (!(backing = READ_ONCE(info->r_path.dentry)))
+        return true;
+    return !(READ_ONCE(backing->d_flags) & DCACHE_OP_REVALIDATE);
 }
 
 static __always_inline int nm_revalidate_backing_child(struct inode *parent_inode, struct inode *inode,
